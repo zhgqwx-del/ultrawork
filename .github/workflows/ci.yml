@@ -203,10 +203,12 @@ jobs:
       #   python-pptx                         the `pptx-edit` skill (S6) — both of its
       #                                       scripts import it unconditionally, and
       #                                       its gate builds its own fixtures with it
+      # The PDF metadata gate expects the encryption fields exposed by pypdf
+      # 7.1.1. Re-evaluate the pin with the PDF skill when upgrading to 7.2+.
       - name: Install the libraries the skills import
         run: >
           python -m pip install --disable-pip-version-check
-          pypdf pypdfium2 pdfplumber reportlab pillow
+          pypdf==7.1.1 pypdfium2 pdfplumber reportlab pillow
           openpyxl lxml python-docx python-pptx pymupdf
       # LibreOffice on ALL THREE platforms (059 §7, upgraded from option B on
       # 2026-08-03 after the first CI run this branch ever had).
@@ -362,7 +364,7 @@ jobs:
       - name: Install the libraries the skills import
         run: >
           python -m pip install --disable-pip-version-check
-          pypdf pypdfium2 pdfplumber reportlab pillow
+          pypdf==7.1.1 pypdfium2 pdfplumber reportlab pillow
           openpyxl lxml python-docx pymupdf
       # Keyed on the manifest: bump a pinned commit and the cache misses, which is
       # exactly right — a new pin must be re-fetched and re-verified by sha256.

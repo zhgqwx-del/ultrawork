@@ -6,3 +6,6 @@
 # Windows). The guard also normalizes EOL defensively; this pins the on-disk form.
 *.generated.ts text eol=lf
 scripts/gen-zh-hant.ts text eol=lf
+
+# Git applies these vendor patches from their checked-out bytes on every OS.
+patches/vendor-opencode-*.patch text eol=lf
