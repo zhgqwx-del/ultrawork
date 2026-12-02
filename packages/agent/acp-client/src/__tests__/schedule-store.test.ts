@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs"
+import { rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ScheduleStore, type TaskDefinition } from "../scheduling/schedule-store"
@@ -31,10 +32,10 @@ describe("schedule store", () => {
     peer = new ScheduleStore(join(directory, "ultrawork.sqlite"))
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     peer.close()
     store.close()
-    rmSync(directory, { force: true, recursive: true })
+    await rm(directory, { force: true, recursive: true, maxRetries: 6, retryDelay: 50 })
   })
 
   test("AC-SCHED-009/016: local alias history and sidebar index accept the same directory while custom paths stay scoped", async () => {

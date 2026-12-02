@@ -432,3 +432,7 @@ bun run --bun scripts/verify-scheduled-opencode.ts --opencode "/path/to/opencode
 草稿 PR [#38](https://github.com/zhgqwx-del/ultrawork/pull/38) 首个候选 `f2e265a360988b8e7235b35263d599a434785fe9` 的远端门禁发现 Windows 检出 CRLF 破坏补丁解析、讨论文件计数漂移、旧 Windows Python 对照测试的 5 秒外层时限，以及 PDF 门禁的依赖变化。修正后，打开 `core.autocrlf` 的模拟干净检出已验证父仓库补丁为 LF，四份补丁可应用到 CRLF 子模块并通过反向检查。文档与本机打包定向 42 项通过，显式 opt-in 的 vendor Global 试验跳过。当前 CI 恢复使用上一次通过的 `pypdf` 7.1.1，同一只读加密信息探针在其上返回 `AES-256`，在 7.2.0 返回 `VNone RNone`。PDF 运行时的 7.2 兼容性另需处理。候选 CI 与工件构建以远端跟进提交为准。
 
 实际睡眠的第一组取证没有发生系统睡眠或唤醒。MyWork 在清醒时分别正常执行两次计划。此组只保留为清醒对照，未计入真实休眠验收。
+
+**AC-SCHED-003／008，macOS 实际休眠恢复通过。** 2026-12-02 America/Los_Angeles，macOS 15.8.3 arm64。使用与候选执行源码一致的隔离 MyWork 原生调试包和回环模型，用户操作系统睡眠及唤醒。电源日志显示 03:24:00 进入睡眠，03:24:57 从短时 DarkWake 回到睡眠，03:28:37 用户唤醒。03:25 的一次性任务只记录 `skipped/missed`，未建会话、未调用模型。03:28 的一次性任务在到期后 37.729 秒提交，只有一条完成记录、一次模型调用和一条原用户消息。宿主和四个 sidecar PID 未变，退出后验证归属进程、监听和临时运行登记均已回收。
+
+跟进候选 `f865fdca2a8114b13c670dd1297a49a85815c31e` 已通过远端文档、Ubuntu Node、Rust 与办公技能作业，以及 Windows Rust。Windows 定时套件暴露测试结束后删除临时目录偶发 `EBUSY`，夹具清理改为在关闭资源后异步有限重试，原断言保留。macOS 办公技能作业仍遇到 Homebrew 的 LibreOffice 下载摘要不符，保留校验并等待重跑。两品牌 Windows/Linux 安装包的实际安装、运行和原生关窗到期仍需单独验收。

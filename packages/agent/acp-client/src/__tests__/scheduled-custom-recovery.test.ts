@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
+import { rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_BRAND } from "@agent/brand"
@@ -65,7 +66,7 @@ async function customRunFixture() {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
-    rmSync(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 })
   }
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

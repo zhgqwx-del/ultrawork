@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { Database } from "bun:sqlite"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync } from "node:fs"
+import { rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { OpenCodeProfileError, type ResolvedOpenCodeProfile } from "../scheduling/opencode-profile"
@@ -33,7 +34,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await Promise.all(services.map((service) => service.close()))
-  rmSync(workspace, { recursive: true, force: true })
+  await rm(workspace, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 })
 })
 
 test("AC-SCHED-009/011: unhydrated profile holds a due job, lost acknowledgement survives restart without resend", async () => {
