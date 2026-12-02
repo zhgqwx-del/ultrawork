@@ -85,7 +85,7 @@ jobs:
       - name: Default macOS icon drift guard
         run: bun run --bun scripts/gen-macos-icon.ts --check
       - name: Typecheck build and packaging automation
-        run: bun run --bun tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --types bun --skipLibCheck scripts/vendor-dependencies.ts scripts/vendor-patches.ts scripts/vendor-dependencies.test.ts scripts/vendor-patches.test.ts scripts/setup.ts scripts/setup.test.ts scripts/build-opencode.ts scripts/build-acp.ts scripts/build-gateway.ts scripts/build-knowledge.ts scripts/sidecar-freshness.ts scripts/sidecar-freshness.test.ts scripts/tauri-brand.ts scripts/build-release.ts scripts/sync-plugin-version.ts scripts/sync-plugin-version.test.ts scripts/macos-icon.ts scripts/macos-icon.test.ts scripts/brand-macos-icon.test.ts scripts/gen-macos-icon.ts scripts/release-ci.ts scripts/release-ci.test.ts scripts/linux-install-layout.ts scripts/linux-install-layout.test.ts
+        run: bun run --bun tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --types bun --skipLibCheck scripts/vendor-dependencies.ts scripts/vendor-patches.ts scripts/vendor-dependencies.test.ts scripts/vendor-patches.test.ts scripts/setup.ts scripts/setup.test.ts scripts/build-opencode.ts scripts/build-acp.ts scripts/build-gateway.ts scripts/build-knowledge.ts scripts/sidecar-freshness.ts scripts/sidecar-freshness.test.ts scripts/tauri-brand.ts scripts/build-release.ts scripts/sync-plugin-version.ts scripts/sync-plugin-version.test.ts scripts/macos-icon.ts scripts/macos-icon.test.ts scripts/brand-macos-icon.test.ts scripts/gen-macos-icon.ts scripts/release-ci.ts scripts/release-ci.test.ts scripts/linux-install-layout.ts scripts/linux-install-layout.test.ts scripts/verify-release-install.ts
       - name: Brand identity and runtime contracts (including Windows)
         working-directory: packages/core/brand
         run: bun run --bun vitest run
@@ -247,8 +247,7 @@ jobs:
       # macOS and Windows ship CJK faces of their own, so this is a Linux-only need.
       # (macOS caveat: LibreOffice >= 26.8 `--headless` cannot SEE those faces — svp
       # backend + a fontconfig that knows no macOS font dirs. The skills pass
-      # SAL_USE_VCLPLUGIN=osx to soffice for that; gotchas §21⑧-bis. The cask
-      # floats on purpose so this job keeps tracking what a `brew install` user gets.)
+      # SAL_USE_VCLPLUGIN=osx to soffice for that; gotchas §21⑧-bis.)
       - name: Install LibreOffice (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -257,7 +256,12 @@ jobs:
             libreoffice-calc libreoffice-writer fonts-noto-cjk fonts-wqy-zenhei
       - name: Install LibreOffice (macOS)
         if: runner.os == 'macOS'
-        run: brew install --cask libreoffice
+        run: |
+          if ! brew install --cask libreoffice; then
+            echo '::warning::LibreOffice Fresh could not be installed. Running all Office checks with the checksum-verified Still cask.'
+            brew install --cask libreoffice-still
+          fi
+          soffice --version
       - name: Install LibreOffice (Windows)
         if: runner.os == 'Windows'
         run: choco install libreoffice-fresh --no-progress -y
