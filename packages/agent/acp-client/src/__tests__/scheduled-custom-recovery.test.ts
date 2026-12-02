@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
-import { rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_BRAND } from "@agent/brand"
@@ -8,6 +7,7 @@ import { OPENCODE_DEFAULT_AGENT_ID } from "@agent/connector"
 import { createSchedulingRoutes } from "../scheduling/schedule-routes"
 import { openManagedScheduleService } from "../scheduling/schedule-service"
 import type { ScheduledRun, TaskDefinition } from "../scheduling/schedule-store"
+import { removeScheduleFixture } from "./remove-schedule-fixture"
 
 async function withCustomRun(check: (fixture: Awaited<ReturnType<typeof customRunFixture>>) => Promise<void>) {
   const fixture = await customRunFixture()
@@ -66,7 +66,7 @@ async function customRunFixture() {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
-    await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 })
+    await removeScheduleFixture(root)
   }
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

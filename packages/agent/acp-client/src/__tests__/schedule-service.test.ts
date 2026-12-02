@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { mkdtempSync } from "node:fs"
-import { rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { OpenCodeProfileError, type ResolvedOpenCodeProfile } from "../scheduling/opencode-profile"
@@ -9,6 +8,7 @@ import { createSchedulingRoutes } from "../scheduling/schedule-routes"
 import { OpenCodePreparationError } from "../scheduling/prepare-opencode-turn"
 import { ScheduleService } from "../scheduling/schedule-service"
 import { ScheduleStore, type TaskDefinition } from "../scheduling/schedule-store"
+import { removeScheduleFixture } from "./remove-schedule-fixture"
 
 const due = Date.parse("2026-12-01T17:00:00Z")
 const identity = { kind: "managed" as const, brandId: "ultrawork" }
@@ -34,7 +34,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await Promise.all(services.map((service) => service.close()))
-  await rm(workspace, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 })
+  await removeScheduleFixture(workspace)
 })
 
 test("AC-SCHED-009/011: unhydrated profile holds a due job, lost acknowledgement survives restart without resend", async () => {

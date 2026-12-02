@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs"
-import { rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ScheduleStore, type TaskDefinition } from "../scheduling/schedule-store"
 import { startDueRun } from "../scheduling/start-due-run"
 import { createSchedulingRoutes } from "../scheduling/schedule-routes"
 import { ScheduleService } from "../scheduling/schedule-service"
+import { removeScheduleFixture } from "./remove-schedule-fixture"
 
 const day = 86_400_000
 const minute = 60_000
@@ -35,7 +35,7 @@ describe("schedule store", () => {
   afterEach(async () => {
     peer.close()
     store.close()
-    await rm(directory, { force: true, recursive: true, maxRetries: 6, retryDelay: 50 })
+    await removeScheduleFixture(directory)
   })
 
   test("AC-SCHED-009/016: local alias history and sidebar index accept the same directory while custom paths stay scoped", async () => {
