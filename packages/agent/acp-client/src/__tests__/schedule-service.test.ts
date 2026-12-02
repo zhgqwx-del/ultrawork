@@ -626,7 +626,7 @@ test("AC-SCHED-025: uncertain delivery can retry independently without sending t
 test("AC-SCHED-018: only definite recurring automatic failures pause that task version", async () => {
   let now = due - 1000
   const day = 86_400_000
-  const service = new ScheduleService(new ScheduleStore(database), {
+  const service = new ScheduleService(new ScheduleStore(":memory:"), {
     now: () => now,
     availabilityIssue: () => null,
     prepare: async () => ({ sessionId: "session", messageId: "original", async submit() {} }),
@@ -641,18 +641,18 @@ test("AC-SCHED-018: only definite recurring automatic failures pause that task v
     now = due + index * day
     await service.tick()
     await service.tick()
-    expect(service.store.jobs()[0]).toMatchObject({ enabled: index < 2 })
+    expect(service.store.jobs().jobs[0]).toMatchObject({ enabled: index < 2 })
   }
-  expect(service.store.jobs()[0]).toMatchObject({ id: job.id, pauseReason: "failure_threshold", nextDue: null })
+  expect(service.store.jobs().jobs[0]).toMatchObject({ id: job.id, pauseReason: "failure_threshold", nextDue: null })
   service.store.setEnabled(job, true, now)
-  expect(service.store.jobs()[0]).toMatchObject({ enabled: true, pauseReason: null, nextDue: now + day })
+  expect(service.store.jobs().jobs[0]).toMatchObject({ enabled: true, pauseReason: null, nextDue: now + day })
 })
 
 test("AC-SCHED-023: active time excludes a completed wait and natural completion wins a stop race", async () => {
   let now = due
   let outcome: "completed" | { pending: { kind: "permission"; id: string }[] } = { pending: [] }
   const stopped = mock(async () => "conflict" as const)
-  const service = new ScheduleService(new ScheduleStore(database), {
+  const service = new ScheduleService(new ScheduleStore(":memory:"), {
     now: () => now,
     availabilityIssue: () => null,
     prepare: async () => ({ sessionId: "session", messageId: "original", async submit() {} }),
@@ -697,7 +697,7 @@ test("AC-SCHED-009/024: explicit save binds the authorized backend until the use
     configRoot: workspace,
   }
   let selected = managed
-  const service = new ScheduleService(new ScheduleStore(database), {
+  const service = new ScheduleService(new ScheduleStore(":memory:"), {
     now: () => now,
     availabilityIssue: () => null,
     supportedModes: ["opencode", "external", "team"],
@@ -731,23 +731,23 @@ test("AC-SCHED-009/024: explicit save binds the authorized backend until the use
   const saved = await put({ ...task, backendIdentity: { ...custom.identity, password: "untrusted" } })
   expect(saved.status).toBe(200)
   const first = await saved.json() as { id: string; version: number }
-  expect(service.store.jobs()[0]?.definition.backendIdentity).toEqual(identity)
+  expect(service.store.jobs().jobs[0]?.definition.backendIdentity).toEqual(identity)
 
   selected = custom
   const unsupported = await put({ ...task, agentId: "acp:fixture", mode: { kind: "team", memberIds: [task.agentId] } })
   expect(unsupported.status).toBe(422)
   expect(await unsupported.json()).toEqual({ error: "team_unavailable" })
-  expect(service.store.jobs()).toHaveLength(1)
+  expect(service.store.jobs().jobs).toHaveLength(1)
   const updateEnabled = (job: { id: string; version: number }, enabled: boolean) =>
     app.request("/scheduling/enable", { method: "PUT", headers: auth, body: JSON.stringify({ ...job, enabled }) })
   const paused = await updateEnabled(first, false)
   expect(paused.status).toBe(200)
   const pausedVersion = await paused.json() as typeof first
-  expect(service.store.jobs()[0]?.definition.backendIdentity).toEqual(identity)
+  expect(service.store.jobs().jobs[0]?.definition.backendIdentity).toEqual(identity)
   const resumed = await updateEnabled(pausedVersion, true)
   expect(resumed.status).toBe(200)
   const resumedVersion = await resumed.json() as typeof first
-  expect(service.store.jobs()[0]?.definition.backendIdentity).toEqual(identity)
+  expect(service.store.jobs().jobs[0]?.definition.backendIdentity).toEqual(identity)
   now = due
   await service.tick()
   expect(service.store.history(first.id)).toMatchObject([{ state: "failed", reason: "profile_changed" }])
@@ -762,8 +762,8 @@ test("AC-SCHED-009/024: explicit save binds the authorized backend until the use
 
   const rebound = await put({ ...task, backendIdentity: identity }, resumedVersion)
   expect(rebound.status).toBe(200)
-  expect(service.store.jobs()[0]?.definition.backendIdentity).toEqual(custom.identity)
-  const payload = JSON.stringify(service.store.jobs())
+  expect(service.store.jobs().jobs[0]?.definition.backendIdentity).toEqual(custom.identity)
+  const payload = JSON.stringify([service.store.jobs(), service.store.jobDetail(service.store.jobs().jobs[0]!.id)])
   expect(payload).not.toContain("local-test")
   expect(payload).not.toContain("fixture-custom")
   expect(payload).not.toContain("untrusted")

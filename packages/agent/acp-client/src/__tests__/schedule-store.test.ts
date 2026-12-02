@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ScheduleStore, type TaskDefinition } from "../scheduling/schedule-store"
@@ -23,11 +23,13 @@ const task: TaskDefinition = {
 
 describe("schedule store", () => {
   let directory: string
+  let workspaceAlias: string | undefined
   let store: ScheduleStore
   let peer: ScheduleStore
 
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), "schedule-store-"))
+    workspaceAlias = undefined
     store = new ScheduleStore(join(directory, "ultrawork.sqlite"))
     peer = new ScheduleStore(join(directory, "ultrawork.sqlite"))
   })
@@ -35,6 +37,11 @@ describe("schedule store", () => {
   afterEach(async () => {
     peer.close()
     store.close()
+    if (workspaceAlias) {
+      // Remove the junction or symlink itself before recursively deleting its root.
+      if (process.platform === "win32") rmdirSync(workspaceAlias)
+      else unlinkSync(workspaceAlias)
+    }
     await removeScheduleFixture(directory)
   })
 
@@ -46,6 +53,7 @@ describe("schedule store", () => {
     mkdirSync(canonical)
     mkdirSync(foreign)
     symlinkSync(canonical, alias, process.platform === "win32" ? "junction" : "dir")
+    workspaceAlias = alias
     const fixture = { ...task, workspace: alias }
     const managed = { kind: "managed", brandId: "ultrawork" } as const
     const custom = { kind: "custom", brandId: "ultrawork", baseUrl: "https://example.invalid", username: "test" } as const
