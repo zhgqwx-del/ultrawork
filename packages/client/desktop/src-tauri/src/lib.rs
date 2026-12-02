@@ -1165,6 +1165,10 @@ fn prepare_port(
 /// A spawned sidecar, as the startup loop sees it.
 struct SpawnedSidecar {
     pid: u32,
+    // The creation identity can already be visible when /proc still reports
+    // the inherited executable image. Keep it for the post-readiness probe.
+    #[cfg(any(target_os = "linux", test))]
+    linux_launch_identity: Option<brand::ProcessIdentity>,
     /// Set once the process has exited. Lets us tell "died on startup" (almost
     /// always a lost bind race) from "still booting" without waiting out the
     /// 15s health timeout.
@@ -1234,10 +1238,9 @@ mod spawned_handle_tests {
         std::thread::sleep(Duration::from_secs(30));
     }
 
-    #[test]
-    fn a_real_child_handle_is_reaped_without_any_os_identity_probe() {
+    fn waiting_child(label: &str) -> (PathBuf, SpawnedSidecar, ChildCleanup) {
         use tauri_plugin_shell::ShellExt;
-        let root = std::env::temp_dir().join(format!("uw-handle-test-{}-{}", std::process::id(), now_millis()));
+        let root = std::env::temp_dir().join(format!("{label}-{}-{}", std::process::id(), now_millis()));
         std::fs::create_dir_all(&root).unwrap();
         let app = tauri::test::mock_builder().plugin(tauri_plugin_shell::init())
             .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
@@ -1246,15 +1249,58 @@ mod spawned_handle_tests {
             .env("ULTRAWORK_HANDLE_PROBE_ROOT", root.to_string_lossy().to_string()).spawn().unwrap();
         let pid = handle.pid();
         let exited = watch_sidecar_exit_with("acp-client", rx, SidecarLog::open_in(root.clone(), "probe"));
-        let child = SpawnedSidecar { pid, exited: exited.clone(), child: Arc::new(Mutex::new(Some(handle))) };
-        let _cleanup = ChildCleanup(child.child.clone());
+        let child = SpawnedSidecar { pid, linux_launch_identity: None, exited, child: Arc::new(Mutex::new(Some(handle))) };
+        let cleanup = ChildCleanup(child.child.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !root.join("ready").exists() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
         assert!(root.join("ready").exists(), "owned fixture did not start");
-        let entry = SidecarEntry { name: "acp-client", port: 4099, pid: Some(pid), identity: None, child: Some(child.child.clone()), exited: Some(exited) };
+        (root, child, cleanup)
+    }
+
+    #[test]
+    fn a_real_child_handle_is_reaped_without_any_os_identity_probe() {
+        let (root, child, _cleanup) = waiting_child("uw-handle-test");
+        let entry = SidecarEntry { name: "acp-client", port: 4099, pid: Some(child.pid), identity: None, child: Some(child.child.clone()), exited: Some(child.exited.clone()) };
         assert!(!sidecar_exit_confirmed(&entry));
         assert!(stop_spawned_child(&child), "the original child handle must terminate it without a PID/name fallback");
         assert!(sidecar_exit_confirmed(&entry));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn linux_ready_identity_updates_only_the_original_live_registration() {
+        let (root, mut child, _cleanup) = waiting_child("uw-linux-identity-test");
+        let initial = brand::ProcessIdentity {
+            pid: child.pid,
+            executable: PathBuf::from("/usr/bin/mywork"),
+            parent_pid: Some(std::process::id()),
+            started_at: "101".into(),
+        };
+        child.linux_launch_identity = Some(initial.clone());
+        let sidecar = brand::ProcessIdentity {
+            executable: PathBuf::from("/usr/bin").join(packaged_sidecar_name("acp-client")),
+            ..initial
+        };
+        let entry = |name, handle| SidecarEntry { name, port: 4099, pid: Some(child.pid), identity: None, child: Some(handle), exited: Some(child.exited.clone()) };
+        let mut registry = [
+            entry("acp-client", Arc::new(Mutex::new(None))),
+            entry("channel-gateway", child.child.clone()),
+            entry("acp-client", child.child.clone()),
+        ];
+        let unrelated_birth = brand::ProcessIdentity { started_at: "102".into(), ..sidecar.clone() };
+        refresh_linux_sidecar_identity(&mut registry, "acp-client", &child, |_| Some(unrelated_birth));
+        assert!(registry.iter().all(|entry| entry.identity.is_none()), "a reused PID cannot adopt a newer process");
+
+        refresh_linux_sidecar_identity(&mut registry, "acp-client", &child, |pid| {
+            assert_eq!(pid, child.pid);
+            Some(sidecar.clone())
+        });
+        assert!(registry[0].identity.is_none(), "a different handle must not be updated");
+        assert!(registry[1].identity.is_none(), "a different sidecar must not be updated");
+        assert_eq!(registry[2].identity, Some(sidecar));
+
+        assert!(stop_spawned_child(&child));
+        refresh_linux_sidecar_identity(&mut registry, "acp-client", &child, |_| panic!("a stopped child must not be probed"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1330,6 +1376,45 @@ fn packaged_sidecar_name(name: &str) -> String {
     packaged_sidecar_name_for(name, &identity.namespace, identity.is_default, cfg!(target_os = "linux"))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_packaged_process_identity(
+    identity: brand::ProcessIdentity,
+    pid: u32,
+    expected_image: &str,
+) -> Option<brand::ProcessIdentity> {
+    (identity.pid == pid
+        && identity.parent_pid == Some(std::process::id())
+        && identity.executable.file_name() == Some(std::ffi::OsStr::new(expected_image)))
+        .then_some(identity)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refresh_linux_sidecar_identity(
+    registry: &mut [SidecarEntry],
+    name: &str,
+    child: &SpawnedSidecar,
+    probe: impl FnOnce(u32) -> Option<brand::ProcessIdentity>,
+) {
+    let Some(launch) = &child.linux_launch_identity else { return };
+    if launch.pid != child.pid || launch.parent_pid != Some(std::process::id()) { return; }
+    let Some(entry) = registry.iter_mut().find(|entry| {
+        entry.name == name && entry.pid == Some(child.pid)
+            && entry.child.as_ref().is_some_and(|handle| std::sync::Arc::ptr_eq(handle, &child.child))
+            && entry.exited.as_ref().is_some_and(|exited| std::sync::Arc::ptr_eq(exited, &child.exited))
+    }) else { return };
+    let Ok(handle) = child.child.lock() else { return };
+    if handle.as_ref().is_none_or(|handle| handle.pid() != child.pid) || sidecar_exit_confirmed(entry) { return; }
+    let expected_image = packaged_sidecar_name(name);
+    let candidate = probe(child.pid)
+        .filter(|identity| identity.started_at == launch.started_at)
+        .and_then(|identity| linux_packaged_process_identity(identity, child.pid, &expected_image));
+    if let Some(candidate) = candidate {
+        if !sidecar_exit_confirmed(entry) {
+            entry.identity = Some(candidate);
+        }
+    }
+}
+
 #[cfg(test)]
 mod packaged_sidecar_tests {
     use super::*;
@@ -1342,6 +1427,27 @@ mod packaged_sidecar_tests {
             assert_ne!(packaged_sidecar_name_for(role, "mywork", false, true), packaged_sidecar_name_for(role, "secondwork", false, true));
             assert_eq!(packaged_sidecar_name_for(role, "mywork", false, false), role, "macOS and Windows retain their app-local names");
         }
+    }
+
+    #[test]
+    fn linux_spawn_identity_requires_the_exact_exec_image_and_original_child() {
+        let expected = packaged_sidecar_name_for("acp-client", "mywork", false, true);
+        let pid = 100;
+        let probe = |executable: &str, candidate_pid, parent_pid| brand::ProcessIdentity {
+            pid: candidate_pid,
+            executable: PathBuf::from(executable),
+            started_at: "101".into(),
+            parent_pid,
+        };
+        let host = Some(std::process::id());
+        let packaged = format!("/usr/bin/{expected}");
+        assert!(linux_packaged_process_identity(probe(&packaged, pid, host), pid, &expected).is_some());
+        assert!(linux_packaged_process_identity(probe("/usr/bin/mywork", pid, host), pid, &expected).is_none(),
+            "Linux can report the inherited host image before this child executes the sidecar");
+        assert!(linux_packaged_process_identity(probe("/usr/bin/acp-client", pid, host), pid, &expected).is_none());
+        assert!(linux_packaged_process_identity(probe(&format!("{packaged}-different"), pid, host), pid, &expected).is_none());
+        assert!(linux_packaged_process_identity(probe(&packaged, pid + 1, host), pid, &expected).is_none());
+        assert!(linux_packaged_process_identity(probe(&packaged, pid, None), pid, &expected).is_none());
     }
 }
 
@@ -1368,7 +1474,13 @@ fn spawn_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry>>(
         .map_err(|e| format!("Failed to spawn {}: {}", name, e))?;
     let pid = child.pid();
     // Dropping CommandChild does not kill the OS process — it continues running.
-    Ok(SpawnedSidecar { pid, exited: watch_sidecar_exit(name, rx), child: std::sync::Arc::new(Mutex::new(Some(child))) })
+    Ok(SpawnedSidecar {
+        pid,
+        #[cfg(any(target_os = "linux", test))]
+        linux_launch_identity: if cfg!(target_os = "linux") { brand::process_identity(pid) } else { None },
+        exited: watch_sidecar_exit(name, rx),
+        child: std::sync::Arc::new(Mutex::new(Some(child))),
+    })
 }
 
 // ── Sidecar log capture ────────────────────────────────────────────
@@ -1749,7 +1861,13 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
             }
             let child = spawn_sidecar(shell_host, name, &args_for(port), &env)?;
             if let Ok(mut reg) = SIDECAR_REGISTRY.lock() {
-                reg.push(SidecarEntry { name, port, pid: Some(child.pid), identity: brand::process_identity(child.pid), child: Some(child.child.clone()), exited: Some(child.exited.clone()) });
+                #[cfg(target_os = "linux")]
+                let identity = child.linux_launch_identity.clone().and_then(|identity| {
+                    linux_packaged_process_identity(identity, child.pid, &packaged_sidecar_name(name))
+                });
+                #[cfg(not(target_os = "linux"))]
+                let identity = brand::process_identity(child.pid);
+                reg.push(SidecarEntry { name, port, pid: Some(child.pid), identity, child: Some(child.child.clone()), exited: Some(child.exited.clone()) });
             }
             if let Some(frame) = &control_frame {
                 let sent = child.child.lock().ok().and_then(|mut handle| {
@@ -1775,6 +1893,15 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
                     last_error = format!("{} health response belongs to another process on port {}", name, port);
                     if fixed { return Err(last_error); }
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _spawn = spawn_guard();
+                    if !shutting_down() {
+                        if let Ok(mut reg) = SIDECAR_REGISTRY.lock() {
+                            refresh_linux_sidecar_identity(&mut reg, name, &child, brand::process_identity);
+                        }
+                    }
                 }
                 if let (Some(bootstrap), Some(auth)) = (scheduler_control, health_auth) {
                     let _spawn = spawn_guard();

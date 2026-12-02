@@ -449,3 +449,7 @@ bun run --bun scripts/verify-scheduled-opencode.ts --opencode "/path/to/opencode
 同一候选的 macOS Office 作业中，LibreOffice Fresh 26.8.3 的下载摘要与发布方公布值一致，但与 Homebrew 当时的摘要不同。CI 优先安装 Fresh，失败则使用 Homebrew 独立校验摘要的 LibreOffice Still，打印实际版本并执行原有全部 Office 测试。这次 CI 修正与验收记录更新未改变 `14a9f171` 的产品源码与安装包构建输入。
 
 Windows 在 `14a9f171` 上通过 45 项定时用例。唯一失败为 AC-SCHED-025 通过断言后清理磁盘夹具时的 `EBUSY`。该用例继续使用真实数据库重启。夹具仅在 Windows 首次清理遇到 `EBUSY` 时显式触发一次 GC，兼容 Bun 1.3.12 关闭数据库后部分语句仍等待回收的问题，保留重试上限及最终失败。
+
+CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全部通过。Windows 定时服务 46 项、桌面 23 项。macOS Office 完成全部行为测试。macOS Rust 作业因 GitHub arm64 runner 容量在队列取消后，于同一提交单独重跑并通过。
+
+工件候选 `14a9f171` 的 Ultrawork Ubuntu 22.04 x64 DEB 实际安装、启动和卸载通过，调度就绪，SIGTERM 回收四个侧车并删除运行登记。MyWork DEB 首次启动四个侧车，但安装探针发现登记的 ACP 路径不符。复用原包的第二次运行通过，旧包问题为间歇性。Linux 宿主在启动时只登记已进入正确品牌可执行文件的子进程，监听验证后对照原句柄和创建时间重新采样。确定性回归覆盖继承宿主镜像、不同出生时间、句柄不符和已退出的子进程。安装探针增加系统进程和登记值一致性检查，Linux 修复候选仍需用新包复测。
