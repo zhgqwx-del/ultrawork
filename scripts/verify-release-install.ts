@@ -278,9 +278,9 @@ async function windowsInstall() {
   ] as const) {
     const installer = await packageFile(pattern)
     const msi = variant === "MSI"
-    const installDir = msi ? msiDir : nsisDir
-    const executable = path.join(installDir, `${mainName}.exe`)
-    const uninstaller = path.join(installDir, "uninstall.exe")
+    // WiX may reuse the user's last NSIS directory after an NSIS uninstall.
+    const executables = (msi ? [msiDir, nsisDir] : [nsisDir]).map((folder) => path.join(folder, `${mainName}.exe`))
+    const uninstaller = path.join(nsisDir, "uninstall.exe")
     const installLog = path.join(root, "msi-install.log")
     try {
       if (msi) run("msiexec.exe", ["/i", installer, "/qn", "/norestart", "/l*v", installLog])
@@ -290,12 +290,17 @@ async function windowsInstall() {
       throw error
     }
     try {
-      await probeInstalledHost(executable, variant)
+      const installed = executables.filter(existsSync)
+      if (installed.length !== 1 && msi && existsSync(installLog)) {
+        console.error(readFileSync(installLog, "utf8").split(/\r?\n/).filter((line) => line.includes("INSTALLDIR")).slice(-12).join("\n"))
+      }
+      assert.equal(installed.length, 1, `${variant} must install exactly one executable in ${executables.join(" or ")}`)
+      await probeInstalledHost(installed[0]!, variant)
     } finally {
       if (msi) run("msiexec.exe", ["/x", installer, "/qn", "/norestart"])
       else run(uninstaller, ["/S"])
       await waitFor(`${variant} uninstall`, 20_000, () => {
-        assert(!existsSync(executable) && !existsSync(uninstaller), "Uninstall left installed executables")
+        assert(!executables.some(existsSync) && !existsSync(uninstaller), "Uninstall left installed executables")
       })
     }
   }
