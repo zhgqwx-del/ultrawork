@@ -265,6 +265,8 @@ async function linuxInstall() {
 }
 
 async function windowsInstall() {
+  const format = process.env.ULTRAWORK_VERIFY_WINDOWS_FORMAT || "all"
+  assert(format === "all" || format === "msi", "Expected all or msi for Windows installer verification")
   const local = process.env.LOCALAPPDATA
   const global = process.env.ProgramW6432 ?? process.env.ProgramFiles
   assert(local && global, "Windows installer destinations are required")
@@ -276,12 +278,14 @@ async function windowsInstall() {
     ["NSIS-offline", /-offline-setup\.exe$/],
     ["MSI", /\.msi$/],
   ] as const) {
+    if (format === "msi" && variant !== "MSI") continue
     const installer = await packageFile(pattern)
     const msi = variant === "MSI"
     // WiX may reuse the user's last NSIS directory after an NSIS uninstall.
     const executables = (msi ? [msiDir, nsisDir] : [nsisDir]).map((folder) => path.join(folder, `${mainName}.exe`))
     const uninstaller = path.join(nsisDir, "uninstall.exe")
     const installLog = path.join(root, "msi-install.log")
+    console.log(`Installing ${identity.productName} using ${variant}`)
     try {
       if (msi) run("msiexec.exe", ["/i", installer, "/qn", "/norestart", "/l*v", installLog])
       else run(installer, ["/S"])
@@ -295,8 +299,10 @@ async function windowsInstall() {
         console.error(readFileSync(installLog, "utf8").split(/\r?\n/).filter((line) => line.includes("INSTALLDIR")).slice(-12).join("\n"))
       }
       assert.equal(installed.length, 1, `${variant} must install exactly one executable in ${executables.join(" or ")}`)
+      console.log(`Launching ${installed[0]}`)
       await probeInstalledHost(installed[0]!, variant)
     } finally {
+      console.log(`Uninstalling ${identity.productName} ${variant}`)
       if (msi) run("msiexec.exe", ["/x", installer, "/qn", "/norestart"])
       else run(uninstaller, ["/S"])
       await waitFor(`${variant} uninstall`, 20_000, () => {

@@ -26,6 +26,11 @@ on:
         type: choice
         options: [linux, windows]
         default: linux
+      windows_installer_format:
+        description: Windows installer format for a verification-only run
+        type: choice
+        options: [all, msi]
+        default: all
       artifact_sha:
         description: Exact commit that produced the selected installers
         type: string
@@ -335,6 +340,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Install candidate and verify Windows startup
         if: runner.os == 'Windows'
+        env:
+          ULTRAWORK_VERIFY_WINDOWS_FORMAT: ${{ inputs.windows_installer_format }}
         run: bun run --bun scripts/verify-release-install.ts "$env:RUNNER_TEMP/install-artifact"
       - name: Install candidate and verify Linux startup
         if: runner.os == 'Linux'
