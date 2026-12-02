@@ -20,7 +20,7 @@ import { formatDateTime, toIsoTimestamp } from "@/lib/format-time"
 import { useI18n } from "@/lib/i18n-context"
 import { useVisibleScheduledHistory } from "@/lib/notifications/scheduled-notifications"
 import { isAbsolutePath, shortenPath } from "@/lib/path-utils"
-import { isCurrentScheduleBackend, pendingConversationIds, scheduledMode, scheduledReplyDeadline, schedulingClient, type DeliveryTarget, type ScheduledJob, type ScheduledMode, type ScheduledRun, type ScheduleRecoveryRun, type ScheduleStatus, type TaskDefinition } from "@/lib/scheduling-client"
+import { isCurrentScheduleBackend, pendingConversationIds, scheduledMode, scheduledReplyDeadline, schedulingClient, type DeliveryTarget, type ScheduledJob, type ScheduledJobSummary, type ScheduledMode, type ScheduledRun, type ScheduledRunStatus, type ScheduleRecoveryRun, type ScheduleStatus, type TaskDefinition } from "@/lib/scheduling-client"
 import { useConnector } from "@/lib/sse-context"
 import type { ChatScheduleHandoff } from "@/lib/use-chat-schedule"
 import { cn } from "@/lib/utils"
@@ -32,7 +32,7 @@ const activeRun = new Set<ScheduledRun["state"]>(["queued", "starting", "submitt
 const sleepBetweenRefreshes = 3000
 const initialHistoryLimit = 30
 
-function runStatus(run: ScheduledRun): string {
+function runStatus(run: ScheduledRunStatus): string {
   if (run.state === "submitted") {
     if (run.reason === "restart_unverified") return "recovery"
     if (run.stop_requested) return "stopping"
@@ -59,7 +59,7 @@ function sameWorkspace(expected: string, actual: string): boolean {
 }
 
 type Editor = { kind: "create"; handoff?: ChatScheduleHandoff } | { kind: "edit"; job: ScheduledJob }
-type Confirmation = { kind: "delete" | "runAndDeliver"; job: ScheduledJob } | { kind: "retry"; run: ScheduledRun }
+type Confirmation = { kind: "delete" | "runAndDeliver"; job: ScheduledJobSummary } | { kind: "retry"; run: ScheduledRun }
 
 export function ScheduledTasksPage() {
   const native = isNativeDesktop()
@@ -77,18 +77,19 @@ export function ScheduledTasksPage() {
   const jobFilter = /^[a-f0-9-]{36}$/i.test(rawJobFilter) ? rawJobFilter : undefined
   const view = jobFilter || searchParams.get("view") === "history" ? "history" : "tasks"
   const [status, setStatus] = useState<ScheduleStatus>()
-  const [jobs, setJobs] = useState<ScheduledJob[]>([])
+  const [jobCursors, setJobCursors] = useState<number[]>([])
+  const cursor = jobCursors.at(-1)
+  const [jobPage, setJobPage] = useState<{ cursor?: number; jobs: ScheduledJobSummary[]; nextCursor?: number }>()
   const [runs, setRuns] = useState<ScheduledRun[]>([])
   const [pendingRuns, setPendingRuns] = useState<ScheduledRun[]>()
   const [targets, setTargets] = useState<DeliveryTarget[] | null>(null)
   const [autoPaused, setAutoPaused] = useState(false)
   const [recoveryRun, setRecoveryRun] = useState<ScheduleRecoveryRun>()
   const [recoveringRunId, setRecoveringRunId] = useState<string>()
-  const [loadedJobs, setLoadedJobs] = useState(false)
   const [loadedHistory, setLoadedHistory] = useState(false)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
-  const [jobRuns, setJobRuns] = useState<{ jobId: string; runs: ScheduledRun[] }>()
+  const [jobRuns, setJobRuns] = useState<{ jobId: string; runs: ScheduledRun[]; title?: string }>()
   const [deletedChats, setDeletedChats] = useState<Set<string>>(() => new Set())
   const [historyLimit, setHistoryLimit] = useState(initialHistoryLimit)
   const [busy, setBusy] = useState(false)
@@ -106,7 +107,10 @@ export function ScheduledTasksPage() {
   const focusHistory = useRef(false)
   const editorReturn = useRef<{ top: number; actionId: string } | undefined>(undefined)
   const ready = native && status?.state === "ready"
-  const canBrowse = ready || jobs.length > 0 || runs.length > 0 || !!pendingRuns?.length
+  const loadedJobs = !!jobPage && jobPage.cursor === cursor
+  const jobs = loadedJobs ? jobPage.jobs : []
+  const nextCursor = loadedJobs ? jobPage.nextCursor : undefined
+  const canBrowse = ready || !!jobPage?.jobs.length || cursor !== undefined || runs.length > 0 || !!pendingRuns?.length
   const handoff = (locationState as { chatScheduleDraft?: ChatScheduleHandoff } | null)?.chatScheduleDraft
 
   useEffect(() => {
@@ -123,7 +127,7 @@ export function ScheduledTasksPage() {
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0
-  }, [view, jobFilter])
+  }, [view, jobFilter, cursor])
 
   const registerHistoryHeading = useCallback((heading: HTMLHeadingElement | null) => {
     historyHeading.current = heading
@@ -147,13 +151,12 @@ export function ScheduledTasksPage() {
     if (!native) return
     const version = ++requestVersion.current
     const [state, list, history, filteredHistory] = await Promise.allSettled([
-      schedulingClient.status(), schedulingClient.list(), schedulingClient.history(), jobFilter ? schedulingClient.history(jobFilter) : Promise.resolve(null),
+      schedulingClient.status(), schedulingClient.list(cursor), schedulingClient.history(), jobFilter ? schedulingClient.history(jobFilter) : Promise.resolve(null),
     ])
     if (!mounted.current || version !== requestVersion.current) return
     setStatus(state.status === "fulfilled" ? state.value : { state: "unavailable", reason: "scheduler_unavailable" })
     if (list.status === "fulfilled") {
-      setLoadedJobs(true)
-      setJobs(list.value.jobs)
+      setJobPage({ cursor, jobs: list.value.jobs, nextCursor: list.value.nextCursor })
       setAutoPaused(list.value.autoPaused)
       setRecoveryRun(list.value.recoveryRun)
     }
@@ -163,10 +166,10 @@ export function ScheduledTasksPage() {
       setPendingRuns(history.value.pendingRuns)
     }
     if (jobFilter && filteredHistory.status === "fulfilled" && filteredHistory.value) {
-      setJobRuns({ jobId: jobFilter, runs: filteredHistory.value.runs })
+      setJobRuns({ jobId: jobFilter, runs: filteredHistory.value.runs, title: filteredHistory.value.jobTitle })
     }
     setReadFailed(list.status === "rejected" || history.status === "rejected" || filteredHistory.status === "rejected")
-  }, [native, jobFilter])
+  }, [native, jobFilter, cursor])
 
   useEffect(() => {
     mounted.current = true
@@ -229,6 +232,11 @@ export function ScheduledTasksPage() {
     })
   }
 
+  function turnTaskPage(after?: number) {
+    setConfirmation(null)
+    setJobCursors((current) => after === undefined ? current.slice(0, -1) : [...current, after])
+  }
+
   async function perform(action: () => Promise<unknown>, success?: string) {
     if (mutation.current) return
     mutation.current = true
@@ -270,6 +278,13 @@ export function ScheduledTasksPage() {
     setNotice(undefined)
     setTargets(null)
     setEditor(value)
+  }
+
+  function editJob(jobId: string) {
+    void perform(async () => {
+      const job = await schedulingClient.job(jobId)
+      if (mounted.current) beginEditing({ kind: "edit", job })
+    })
   }
 
   function closePage() {
@@ -364,7 +379,8 @@ export function ScheduledTasksPage() {
   const shownRuns = visibleRuns.slice(0, historyLimit)
   useVisibleScheduledHistory(key, !editor && canBrowse && view === "history" ? shownRuns : undefined)
   const visibleHistoryLoaded = jobFilter ? jobRuns?.jobId === jobFilter : loadedHistory
-  const historyTaskTitle = jobFilter && (jobById.get(jobFilter)?.definition.title ?? visibleRuns[0]?.job_title)
+  const historyTaskTitle = jobFilter && (jobById.get(jobFilter)?.definition.title ??
+    (jobRuns?.jobId === jobFilter ? jobRuns.title : undefined) ?? visibleRuns[0]?.job_title)
   const deviceTimeZone = view === "history" ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined
 
   return (
@@ -426,6 +442,13 @@ export function ScheduledTasksPage() {
             <TabsContent value="tasks" className="mt-0 min-w-0">
               <section aria-label={t("schedule.jobs")} className="grid gap-3">
                 {autoPaused && <p className="text-sm text-muted-foreground">{t("schedule.pausedHint")}</p>}
+                {(cursor !== undefined || nextCursor !== undefined) && <div className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" variant="outline" disabled={cursor === undefined || busy}
+                    onClick={() => turnTaskPage()}>{t("schedule.previousTasks")}</Button>
+                  <Button type="button" size="sm" variant="outline" disabled={nextCursor === undefined || busy}
+                    onClick={() => turnTaskPage(nextCursor)}>{t("schedule.nextTasks")}</Button>
+                </div>}
+                {cursor !== undefined && !loadedJobs && !readFailed && <p role="status" className="text-sm text-muted-foreground">{t("schedule.loadingTasks")}</p>}
                 {loadedJobs && !jobs.length && <p className="rounded-lg border border-dashed border-border p-5 text-sm text-muted-foreground">{t("schedule.emptyJobs")}</p>}
                 {jobs.map((job) => {
                   const { definition } = job
@@ -483,7 +506,7 @@ export function ScheduledTasksPage() {
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
-                            <DropdownMenuItem disabled={!ready || busy || editor !== null} onSelect={() => beginEditing({ kind: "edit", job })}>
+                            <DropdownMenuItem disabled={!ready || busy || editor !== null} onSelect={() => editJob(job.id)}>
                               {t("schedule.edit")}
                             </DropdownMenuItem>
                             <DropdownMenuItem disabled={busy || (!job.enabled && (!ready || !configured))}

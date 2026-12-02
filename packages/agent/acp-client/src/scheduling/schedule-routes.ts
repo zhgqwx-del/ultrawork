@@ -15,6 +15,7 @@ const schedule = z.discriminatedUnion("kind", [
   z.strictObject({ ...clock, kind: z.literal("weekly"), days: z.array(z.number().int().min(0).max(6)).min(1).max(7) }),
 ])
 const jobVersion = z.strictObject({ id: z.uuid(), version: z.number().int().positive() })
+const jobCursor = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.int().positive()).optional()
 const enable = jobVersion.extend({ enabled: z.boolean() })
 const preview = z.strictObject({ schedule })
 const reference = z.string().min(1).max(1024)
@@ -78,11 +79,18 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
   if (!service) return app
 
   app.get("/scheduling/jobs", (c) => {
+    const cursor = jobCursor.safeParse(c.req.query("after"))
+    if (!cursor.success) return c.json({ error: "invalid_request" }, 400)
     const recovery = service.store.recoveryRun()
     return c.json({
-      jobs: service.store.jobs(), autoPaused: service.store.autoPaused(),
+      ...service.store.jobs(cursor.data), autoPaused: service.store.autoPaused(),
       ...(recovery && { recoveryRun: { id: recovery.id, job_title: recovery.job_title } }),
     })
+  })
+  app.get("/scheduling/job", (c) => {
+    const id = z.uuid().safeParse(c.req.query("jobId"))
+    if (!id.success) return c.json({ error: "invalid_request" }, 400)
+    return c.json(service.store.jobDetail(id.data))
   })
   app.post("/scheduling/preview", async (c) => {
     const result = preview.safeParse(await c.req.json().catch(() => null))
@@ -147,7 +155,9 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
   app.get("/scheduling/history", (c) => {
     const id = c.req.query("jobId")
     if (id !== undefined && !z.uuid().safeParse(id).success) return c.json({ error: "invalid_request" }, 400)
-    return c.json({ runs: service.store.recentHistory(id, 300), pendingRuns: service.store.pendingRuns(id) })
+    return c.json({ runs: service.store.recentHistory(id, 300), pendingRuns: service.store.pendingRuns(id),
+      ...(id && { jobTitle: service.store.jobTitle(id) }),
+    })
   })
   app.get("/scheduling/sessions", async (c) => {
     const result = workspace.safeParse(c.req.query("workspace"))

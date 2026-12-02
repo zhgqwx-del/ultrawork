@@ -763,7 +763,7 @@ test("AC-SCHED-009/024: explicit save binds the authorized backend until the use
   const rebound = await put({ ...task, backendIdentity: identity }, resumedVersion)
   expect(rebound.status).toBe(200)
   expect(service.store.jobs().jobs[0]?.definition.backendIdentity).toEqual(custom.identity)
-  const payload = JSON.stringify([service.store.jobs(), service.store.jobDetail(service.store.jobs().jobs[0]!.id)])
+  const payload = JSON.stringify([service.store.jobs(), service.store.jobDetail(first.id)])
   expect(payload).not.toContain("local-test")
   expect(payload).not.toContain("fixture-custom")
   expect(payload).not.toContain("untrusted")

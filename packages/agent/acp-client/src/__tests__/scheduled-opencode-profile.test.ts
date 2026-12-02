@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { DEFAULT_BRAND, resolveIdentity } from "@agent/brand"
 import { resolveOpenCodeProfile, resolveOpenCodeProfileForRun, resolveOpenCodeProfileForTask } from "../scheduling/opencode-profile"
 import { prepareOpenCodeTurn } from "../scheduling/prepare-opencode-turn"
-import type { TaskDefinition } from "../scheduling/schedule-store"
+import { ScheduleStore, type TaskDefinition } from "../scheduling/schedule-store"
+import { startDueRun } from "../scheduling/start-due-run"
 
 const cleanups: (() => void)[] = []
 
@@ -73,6 +74,7 @@ interface Command {
 function openCodeFixture({
   username, password, workspace, prefix = "", model = "fixture/paid", smallModel,
   providers = [paidProvider], name, reportedWorkspace = workspace,
+  onCreate, onDiscard, discardStatus = 200, promptStatus = 204,
 }: {
   username: string
   password: string
@@ -83,6 +85,10 @@ function openCodeFixture({
   reportedWorkspace?: string
   providers?: Array<typeof paidProvider | typeof freeProvider>
   name: string
+  onCreate?: () => void
+  onDiscard?: () => void
+  discardStatus?: number
+  promptStatus?: number
 }) {
   mkdirSync(workspace, { recursive: true })
   const commands: Command[] = []
@@ -104,12 +110,25 @@ function openCodeFixture({
       if (req.method === "GET" && path === `${prefix}/provider`) {
         return Response.json({ all: providers, connected: providers.map((p) => p.id) })
       }
+      if (path === `${prefix}/session/${sessionId}/discard_empty` && req.method === "POST") {
+        commands.push({ path, directory, body: await req.json() as Record<string, unknown> })
+        onDiscard?.()
+        return Response.json(discardStatus === 200, { status: discardStatus })
+      }
+      if (path === `${prefix}/session/${sessionId}` && req.method === "DELETE") {
+        commands.push({ path, directory, body: {} })
+        return Response.json(true)
+      }
       if (req.method === "POST" && (path === `${prefix}/session` || path === `${prefix}/session/${sessionId}/prompt_async` ||
         path === `${prefix}/session/${sessionId}/scheduled_prompt_async`)) {
-        commands.push({ path, directory, body: await req.json() as Record<string, unknown> })
-        return path.endsWith("prompt_async")
-          ? new Response(null, { status: 204 })
-          : Response.json({ id: sessionId, directory: reportedWorkspace })
+        const body = await req.json() as Record<string, unknown>
+        commands.push({ path, directory, body })
+        if (path.endsWith("prompt_async")) return new Response(null, { status: promptStatus })
+        onCreate?.()
+        return Response.json({
+          id: sessionId, directory: reportedWorkspace, title: body.title, slug: "scheduled-report",
+          time: { created: 123, updated: 124 },
+        })
       }
       return new Response(null, { status: 404 })
     },
@@ -172,6 +191,127 @@ describe("scheduled OpenCode backend identity", () => {
 })
 
 describe("scheduled OpenCode preparation", () => {
+  it("AC-SCHED-005: discards a fresh session on the pinned backend when a task edit wins before submission", async () => {
+    const brand = managedBrand()
+    const workspace = join(brand.root, "Workspace")
+    const store = new ScheduleStore(":memory:")
+    cleanups.push(() => store.close())
+    const savedAt = Date.UTC(2026, 0, 2, 9)
+    const due = Date.UTC(2026, 0, 2, 10)
+    const definition = task(workspace)
+    const saved = store.save(definition, true, savedAt)
+    const server = openCodeFixture({
+      name: "edited", username: "managed-user", password: "managed-password", workspace,
+      onCreate: () => store.save({ ...definition, title: "Edited report" }, true, due, saved),
+    })
+    brand.profile({ kind: "managed" })
+    brand.env.OPENCODE_BASE_URL = server.baseUrl
+    const profile = resolveOpenCodeProfile(brand.env)
+
+    expect(await startDueRun(store, (input) => prepareOpenCodeTurn(input, profile), () => due))
+      .toMatchObject({ state: "invalidated" })
+    expect(server.commands).toEqual([
+      { path: "/session", directory: workspace, body: { title: definition.title } },
+      {
+        path: `/session/${server.sessionId}/discard_empty`, directory: workspace,
+        body: { directory: workspace, title: definition.title, slug: "scheduled-report", createdAt: 123, updatedAt: 124 },
+      },
+    ])
+  })
+
+  it("AC-SCHED-023: stop before submission stays stopped even when guarded cleanup fails", async () => {
+    const brand = managedBrand()
+    const workspace = join(brand.root, "Workspace")
+    const store = new ScheduleStore(":memory:")
+    cleanups.push(() => store.close())
+    const due = Date.UTC(2026, 0, 2, 10)
+    const saved = store.save(task(workspace), true, due - 60_000)
+    let stop = true
+    const server = openCodeFixture({
+      name: "stopped", username: "managed-user", password: "managed-password", workspace, discardStatus: 503,
+      onCreate: () => {
+        if (stop) store.requestStop(store.history(saved.id)[0].id)
+      },
+    })
+    brand.profile({ kind: "managed" })
+    brand.env.OPENCODE_BASE_URL = server.baseUrl
+    const prepare = (input: TaskDefinition) => prepareOpenCodeTurn(input, resolveOpenCodeProfile(brand.env))
+    expect(await startDueRun(store, prepare, () => due)).toMatchObject({ state: "invalidated" })
+    expect(store.history(saved.id)[0]).toMatchObject({ state: "stopped", reason: "user_stop", session_id: null })
+    expect(server.commands.map(({ path }) => path)).toEqual(["/session", `/session/${server.sessionId}/discard_empty`])
+
+    stop = false
+    expect(await startDueRun(store, prepare, () => due + 86_400_000)).toMatchObject({ state: "submitted" })
+    expect(server.commands.map(({ path }) => path)).toEqual([
+      "/session", `/session/${server.sessionId}/discard_empty`,
+      "/session", `/session/${server.sessionId}/scheduled_prompt_async`,
+    ])
+  })
+
+  it("AC-SCHED-011: persists a definite guard rejection before starting cleanup", async () => {
+    const brand = managedBrand()
+    const workspace = join(brand.root, "Workspace")
+    const store = new ScheduleStore(":memory:")
+    cleanups.push(() => store.close())
+    const due = Date.UTC(2026, 0, 2, 10)
+    const saved = store.save(task(workspace), true, due - 60_000)
+    const observed: ReturnType<ScheduleStore["history"]> = []
+    const server = openCodeFixture({
+      name: "revalidated", username: "managed-user", password: "managed-password", workspace,
+      onDiscard: () => observed.push(store.history(saved.id)[0]),
+    })
+    brand.profile({ kind: "managed" })
+    brand.env.OPENCODE_BASE_URL = server.baseUrl
+    const profile = resolveOpenCodeProfile(brand.env)
+    let checks = 0
+    const prepare = (input: TaskDefinition) => prepareOpenCodeTurn(input, profile, () => {
+      if (++checks === 2) throw new Error("Changed just after recording the intent")
+      return profile
+    })
+    expect(await startDueRun(store, prepare, () => due)).toMatchObject({ state: "prepare_failed" })
+    expect(observed).toHaveLength(1)
+    expect(observed[0]).toMatchObject({
+      state: "failed", reason: "profile_changed", session_id: null, message_id: null,
+    })
+    expect(server.commands.map(({ path }) => path)).toEqual(["/session", `/session/${server.sessionId}/discard_empty`])
+  })
+
+  it("AC-SCHED-011: preserves the session and does not resubmit when the HTTP result is ambiguous", async () => {
+    const brand = managedBrand()
+    const workspace = join(brand.root, "Workspace")
+    const store = new ScheduleStore(":memory:")
+    cleanups.push(() => store.close())
+    const savedAt = Date.UTC(2026, 0, 2, 9)
+    const due = Date.UTC(2026, 0, 2, 10)
+    store.save(task(workspace), true, savedAt)
+    const server = openCodeFixture({
+      name: "ambiguous", username: "managed-user", password: "managed-password", workspace, promptStatus: 503,
+    })
+    brand.profile({ kind: "managed" })
+    brand.env.OPENCODE_BASE_URL = server.baseUrl
+    const profile = resolveOpenCodeProfile(brand.env)
+    const start = () => startDueRun(store, (input) => prepareOpenCodeTurn(input, profile), () => due)
+    expect(await start()).toMatchObject({ state: "submission_unknown" })
+    expect(await start()).toBeNull()
+    expect(server.commands.map(({ path }) => path)).toEqual([
+      "/session", `/session/${server.sessionId}/scheduled_prompt_async`,
+    ])
+  })
+
+  it("preserves unused sessions on custom OpenCode without issuing a cleanup mutation", async () => {
+    const brand = managedBrand()
+    const workspace = join(brand.root, "Workspace")
+    const server = openCodeFixture({
+      name: "custom-discard", username: "custom-user", password: "custom-password", workspace, discardStatus: 404,
+    })
+    brand.profile({ kind: "custom", baseUrl: server.baseUrl, username: "custom-user", password: "custom-password" })
+    const prepared = await prepareOpenCodeTurn(task(workspace), resolveOpenCodeProfile(brand.env))
+    await prepared.discard()
+    await prepared.discard()
+    await expect(prepared.submit()).rejects.toThrow("already")
+    expect(server.commands.map(({ path }) => path)).toEqual(["/session"])
+  })
+
   it("AC-SCHED-009/024: routes to distinct loopback services with each profile's auth and saved workspace", async () => {
     const brand = managedBrand()
     const workA = join(brand.root, "Workspace A")
@@ -188,6 +328,7 @@ describe("scheduled OpenCode preparation", () => {
       body: { messageID: first.messageId, model: { providerID: "fixture", modelID: "paid" } },
     })
     await expect(first.submit()).rejects.toThrow("already")
+    await first.discard()
 
     brand.profile({ kind: "custom", baseUrl: `${custom.baseUrl}/`, username: "custom-user", password: "custom-password" })
     const managedRequestCount = managed.requestCount()
@@ -224,7 +365,8 @@ describe("scheduled OpenCode preparation", () => {
     brand.consent(JSON.stringify({ consented: false }))
     expect(() => prepared.validateBeforeSubmit()).toThrow("consent")
     await expect(prepared.submit()).rejects.toThrow("consent")
-    expect(server.commands).toHaveLength(1)
+    await prepared.discard()
+    expect(server.commands.map(({ path }) => path)).toEqual(["/session", `/session/${server.sessionId}/discard_empty`])
   })
 
   it("AC-SCHED-009: a rejected custom connection never retries against local OpenCode", async () => {
@@ -272,10 +414,12 @@ describe("scheduled OpenCode preparation", () => {
     brand.profile({ ...custom, password: "rotated" })
     expect(() => rotated.validateBeforeSubmit()).toThrow("profile changed")
     await expect(rotated.submit()).rejects.toMatchObject({ code: "profile_changed" })
+    await rotated.discard()
     brand.profile(custom)
     const switched = await prepareOpenCodeTurn(task(workspace), pinned, revalidate)
     brand.profile({ kind: "managed" })
     await expect(switched.submit()).rejects.toMatchObject({ code: "profile_changed" })
+    await switched.discard()
     expect(server.commands.map(({ path }) => path)).toEqual(["/session", "/session"])
   })
 })

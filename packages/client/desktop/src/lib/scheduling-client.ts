@@ -39,7 +39,11 @@ export type ScheduledJob = JobVersion & {
   enabled: boolean
   nextDue: number | null
   pauseReason?: string | null
-  latestRun?: ScheduledRun
+}
+export type ScheduledJobSummary = Omit<ScheduledJob, "definition"> & {
+  definition: Pick<TaskDefinition, "title" | "workspace" | "agentId" | "schedule" | "deliveryTargetId" | "backendIdentity"> &
+    { mode: Pick<TaskDefinition["mode"], "kind"> }
+  latestRun?: ScheduledRunStatus & Pick<ScheduledRun, "id">
   hasActiveRun?: boolean
 }
 export type DeliveryTarget = { id: string; label: string; channelType: string }
@@ -68,8 +72,9 @@ export type ScheduledRun = {
   delivery_state?: "pending" | "sending" | "sent" | "unknown" | "failed" | null
   delivery_target_id?: string | null
 }
+export type ScheduledRunStatus = Pick<ScheduledRun, "state" | "reason" | "waiting_since" | "stop_requested">
 
-type Operation = "status" | "list" | "history" | "preview" | "save" | "enable" | "run" | "stop" | "delete" | "pause" |
+type Operation = "status" | "list" | "job" | "history" | "preview" | "save" | "enable" | "run" | "stop" | "delete" | "pause" |
   "deliveryTargets" | "retryDelivery" | "sessions" | "confirmInterruption" | "workspaceMatch"
 
 function request<T>(operation: Operation, payload?: object): Promise<T> {
@@ -78,8 +83,13 @@ function request<T>(operation: Operation, payload?: object): Promise<T> {
 
 export const schedulingClient = {
   status: () => request<ScheduleStatus>("status"),
-  list: () => request<{ jobs: ScheduledJob[]; autoPaused: boolean; recoveryRun?: ScheduleRecoveryRun }>("list"),
-  history: (jobId?: string) => request<{ runs: ScheduledRun[]; pendingRuns?: ScheduledRun[] }>("history", jobId ? { jobId } : undefined),
+  list: (after?: number) => request<{ jobs: ScheduledJobSummary[]; nextCursor?: number; autoPaused: boolean; recoveryRun?: ScheduleRecoveryRun }>(
+    "list", after === undefined ? undefined : { after },
+  ),
+  job: (jobId: string) => request<ScheduledJob>("job", { jobId }),
+  history: (jobId?: string) => request<{ runs: ScheduledRun[]; pendingRuns?: ScheduledRun[]; jobTitle?: string }>(
+    "history", jobId ? { jobId } : undefined,
+  ),
   sessions: (workspace: string) => request<{ sessionIds: string[]; pendingCount: number }>("sessions", { workspace }),
   workspaceMatch: (runId: string, workspace: string) => request<{ matches: boolean }>("workspaceMatch", { runId, workspace }),
   preview: (schedule: Schedule) => request<{ nextDue: number | null }>("preview", { schedule }),
@@ -113,7 +123,7 @@ export function isCurrentScheduleBackend(
   }
 }
 
-export function scheduledMode(definition: Pick<TaskDefinition, "agentId" | "mode">): ScheduledMode {
+export function scheduledMode(definition: Pick<ScheduledJobSummary["definition"], "agentId" | "mode">): ScheduledMode {
   if (definition.mode.kind === "team") return "team"
   return definition.agentId === OPENCODE_DEFAULT_AGENT_ID ? "opencode" : "external"
 }

@@ -256,6 +256,20 @@ jobs:
           include-hidden-files: true
           path: .brand-build/artifacts/${{ matrix.brand == 'mywork' && 'mywork' || 'ultrawork' }}/**/*
 
+      - name: Prepare virtual display for installer verification
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
+        run: sudo apt-get install -y xvfb xauth dbus-x11
+
+      - name: Install candidate and verify Windows startup
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'Windows'
+        timeout-minutes: 12
+        run: bun run --bun scripts/verify-release-install.ts .brand-build/artifacts/${{ matrix.brand == 'mywork' && 'mywork' || 'ultrawork' }}
+
+      - name: Install candidate and verify Linux startup
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
+        timeout-minutes: 12
+        run: dbus-run-session -- xvfb-run -a bun run --bun scripts/verify-release-install.ts .brand-build/artifacts/${{ matrix.brand == 'mywork' && 'mywork' || 'ultrawork' }}
+
   # Version tags (v*) get a real GitHub Release page with every installer
   # attached. workflow_dispatch runs stay artifact-only (verification builds).
   publish:

@@ -9,7 +9,7 @@ export interface PreparedTurn {
   engineDeadline?: boolean
   engineGeneration?: string
   validateBeforeSubmit?(): void
-  discard?(): void
+  discard?(): void | Promise<void>
   submit(): Promise<void>
 }
 
@@ -39,18 +39,18 @@ export async function startDueRun(
     turn = await prepare(next.definition)
     turn.validateBeforeSubmit?.()
   } catch (error) {
-    turn?.discard?.()
     const reason = error instanceof OpenCodePreparationError || error instanceof OpenCodeProfileError ||
         error instanceof TaskBackendUnboundError
       ? error.code
       : "prepare_failed"
     store.finish(runId, "failed", reason)
+    await turn?.discard?.()
     return { runId, state: "prepare_failed" as const }
   }
 
   if (!canSubmit()) {
-    turn.discard?.()
     store.finish(runId, "interrupted", "restart")
+    await turn.discard?.()
     return { runId, state: "invalidated" as const }
   }
   const target = turn.backendIdentity
@@ -58,7 +58,7 @@ export async function startDueRun(
         engineDeadline: turn.engineDeadline, engineGeneration: turn.engineGeneration }
     : undefined
   if (!store.recordSubmission(runId, turn.sessionId, turn.messageId, now(), target)) {
-    turn.discard?.()
+    await turn.discard?.()
     return { runId, state: "invalidated" as const }
   }
   try {
@@ -68,7 +68,8 @@ export async function startDueRun(
     // transport failures remain ambiguous, including lost acknowledgements.
     if (error instanceof OpenCodePreparationError &&
         (error.code === "trial_consent_required" || error.code === "profile_changed")) {
-      store.finish(runId, "failed", error.code)
+      store.finishUnsent(runId, error.code)
+      await turn.discard?.()
       return { runId, state: "prepare_failed" as const }
     }
     store.recordUnknownSubmission(runId)

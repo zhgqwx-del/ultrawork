@@ -29,7 +29,7 @@ interface PreparedOpenCodeTurn {
   engineDeadline?: boolean
   engineGeneration?: string
   validateBeforeSubmit(): void
-  discard(): void
+  discard(): Promise<void>
   submit(): Promise<void>
 }
 
@@ -147,7 +147,7 @@ export async function prepareOpenCodeTurn(
   const profile = initialProfile ?? resolveOpenCodeProfile()
   const readCurrent = revalidate ?? (initialProfile ? undefined : () => resolveOpenCodeProfileForTask(profile.identity))
   validateTask(team ? { ...definition, mode: { kind: "single" } } : definition, profile)
-  const { workspace, title, prompt, agentId } = definition
+  const { workspace, title, prompt } = definition
   const backend = new OpenCodeBackend({ ...profile.connection, workingDirectory: workspace })
   const connector = new Connector()
   connector.registerBackend(backend)
@@ -161,11 +161,22 @@ export async function prepareOpenCodeTurn(
     const messageId = `msg_000000000000${randomBytes(7).toString("hex")}`
     const session = team
       ? teamSession = await team.createSession(connector, backend, messageId)
-      : await connector.createSession({ title, directory: workspace, agentId })
-    if (!sameScheduledWorkspace(session.directory, workspace, profile.identity.kind === "managed")) {
+      : await backend.api.createSession({ title })
+    const directory = team ? session.directory : session.directory ?? workspace
+    if (!sameScheduledWorkspace(directory, workspace, profile.identity.kind === "managed")) {
       throw new OpenCodePreparationError("workspace_unavailable", "OpenCode created the session in a different workspace")
     }
-    let attempted = false
+    const discardEmptySession = async () => {
+      if (profile.identity.kind !== "managed" || !("time" in session) || !session.directory ||
+          !session.slug || session.title !== title ||
+          !Number.isSafeInteger(session.time?.created) || !Number.isSafeInteger(session.time?.updated)) return
+      // Preserve the session if the pinned server cannot prove it is unused.
+      await backend.api.discardEmptySession(session.id, {
+        directory: session.directory, title: session.title, slug: session.slug,
+        createdAt: session.time.created, updatedAt: session.time.updated,
+      }).catch(() => {})
+    }
+    let state: "prepared" | "validation_failed" | "closed" = "prepared"
     const validateBeforeSubmit = () => {
       if (readCurrent) validatePreparedProfile(profile, readCurrent)
       if (requiresConsent) assertFreeTrialConsent(profile.configRoot)
@@ -177,16 +188,30 @@ export async function prepareOpenCodeTurn(
       engineDeadline: profile.identity.kind === "managed",
       engineGeneration: profile.identity.kind === "managed" ? managedEngineGeneration(profile.connection.baseUrl) : undefined,
       validateBeforeSubmit,
-      discard() {
-        attempted = true
-        if (team) void team.discardSession(connector, session.id).catch(() => {}).finally(() => connector.dispose())
-        else connector.dispose()
+      async discard() {
+        if (state === "closed") return
+        state = "closed"
+        if (team) {
+          void team.discardSession(connector, session.id).catch(() => {}).finally(() => connector.dispose())
+          return
+        }
+        try {
+          await discardEmptySession()
+        } finally {
+          connector.dispose()
+        }
       },
       async submit() {
-        if (attempted) throw new Error("This OpenCode turn was already attempted")
-        attempted = true
+        if (state !== "prepared") throw new Error("This OpenCode turn was already attempted")
         try {
           validateBeforeSubmit()
+        } catch (error) {
+          state = team ? "closed" : "validation_failed"
+          if (team) connector.dispose()
+          throw error
+        }
+        state = "closed"
+        try {
           await connector.prompt(session.id, prompt, {
             ...team?.promptOptions, model, messageID: messageId, scheduled: profile.identity.kind === "managed",
           })

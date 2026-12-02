@@ -44,6 +44,7 @@ const NEEDS_REPAIR = new Set([
   "agent_unavailable", "model_unavailable", "profile_changed", "profile_unbound", "team_unavailable",
   "trial_consent_required", "unsupported_task", "workspace_unavailable",
 ])
+const JOB_PAGE_SIZE = 40
 const WAITING_FOR_INTERACTION = "state = 'submitted' AND waiting_since IS NOT NULL AND stop_requested = 0 AND reason IS NOT 'restart_unverified'"
 const LOCAL_WORKSPACE = `(substr(agent_id, 1, 4) = 'acp:' OR CASE WHEN json_valid(backend_identity)
   THEN json_extract(backend_identity, '$.kind') = 'managed' ELSE 0 END)`
@@ -477,6 +478,14 @@ export class ScheduleStore {
     this.db.query("UPDATE runs SET delivery_state = 'unknown' WHERE delivery_state = 'sending'").run()
   }
 
+  /** A final local guard rejected the run before any prompt request was made. */
+  finishUnsent(id: string, reason: "profile_changed" | "trial_consent_required"): void {
+    this.db.transaction(() => {
+      if (!this.finish(id, "failed", reason)) return
+      this.db.query("UPDATE runs SET session_id = NULL, message_id = NULL WHERE id = ?").run(id)
+    }).immediate()
+  }
+
   /** The caller must have terminal evidence before releasing a submitted run. */
   finish(id: string, state: "completed" | "failed" | "stopped" | "interrupted" | "timed_out", reason: string | null, now?: number): boolean {
     return this.db.transaction(() => {
@@ -571,18 +580,35 @@ export class ScheduleStore {
     return { sessionIds: ids.map(({ session_id }) => session_id), pendingCount: pending?.count ?? 0 }
   }
 
-  jobs() {
-    const latest = this.db.query<ScheduledRun, [string]>("SELECT * FROM runs WHERE job_id = ? ORDER BY rowid DESC LIMIT 1")
-    return this.db.query<Job, []>("SELECT * FROM jobs WHERE deleted = 0 ORDER BY rowid").all().map((job) => ({
-      id: job.id,
-      version: job.version,
-      definition: JSON.parse(job.definition) as TaskDefinition,
-      enabled: job.enabled === 1,
-      nextDue: job.next_due,
-      pauseReason: job.pause_reason,
-      latestRun: latest.get(job.id) ?? undefined,
-      hasActiveRun: this.hasActiveRun(job.id),
-    }))
+  jobs(after = 0) {
+    const rows = this.db.query<Job & { rowid: number }, [number, number]>(
+      "SELECT rowid, * FROM jobs WHERE rowid > ? AND deleted = 0 ORDER BY rowid LIMIT ?",
+    ).all(after, JOB_PAGE_SIZE + 1)
+    const latest = this.db.query<Pick<ScheduledRun, "id" | "state" | "reason" | "waiting_since" | "stop_requested">, [string]>(
+      "SELECT id, state, reason, waiting_since, stop_requested FROM runs WHERE job_id = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    const jobs = rows.slice(0, JOB_PAGE_SIZE).map((job) => {
+      const { title, workspace, agentId, mode, schedule, deliveryTargetId, backendIdentity } = JSON.parse(job.definition) as TaskDefinition
+      return {
+        ...this.jobMetadata(job),
+        definition: { title, workspace, agentId, mode: { kind: mode.kind }, schedule, deliveryTargetId, backendIdentity },
+        latestRun: latest.get(job.id) ?? undefined,
+        hasActiveRun: this.hasActiveRun(job.id),
+      }
+    })
+    return { jobs, ...(rows.length > JOB_PAGE_SIZE && { nextCursor: rows[JOB_PAGE_SIZE - 1]?.rowid }) }
+  }
+
+  jobDetail(id: string) {
+    const job = this.job(id)
+    if (!job) throw new ScheduleStoreError("not_found", "Schedule not found")
+    return { ...this.jobMetadata(job), definition: JSON.parse(job.definition) as TaskDefinition }
+  }
+
+  jobTitle(id: string): string | undefined {
+    return this.db.query<{ title: string }, [string]>(
+      "SELECT json_extract(definition, '$.title') AS title FROM jobs WHERE id = ? AND deleted = 0",
+    ).get(id)?.title
   }
 
   teamRunForSession(sessionId: string): ScheduledRun | null {
@@ -613,6 +639,16 @@ export class ScheduleStore {
 
   private job(id: string): Job | null {
     return this.db.query<Job, [string]>("SELECT * FROM jobs WHERE id = ? AND deleted = 0").get(id)
+  }
+
+  private jobMetadata(job: Job) {
+    return {
+      id: job.id,
+      version: job.version,
+      enabled: job.enabled === 1,
+      nextDue: job.next_due,
+      pauseReason: job.pause_reason,
+    }
   }
 
   private run(id: string): ScheduledRun | null {

@@ -5,7 +5,7 @@ import { router } from "@/router"
 import { APP_BRAND } from "@/lib/brand"
 import { formatDateTime } from "@/lib/format-time"
 import { ApiError } from "@agent/api-client"
-import type { ScheduledJob, ScheduledRun } from "@/lib/scheduling-client"
+import type { ScheduledJob, ScheduledJobSummary, ScheduledRun } from "@/lib/scheduling-client"
 
 const { invoke, setWorkspace, getSession, createApiClient, listSessions } = vi.hoisted(() => ({
   invoke: vi.fn(), setWorkspace: vi.fn(), getSession: vi.fn(), createApiClient: vi.fn(), listSessions: vi.fn(),
@@ -126,28 +126,40 @@ test("AC-SCHED-001/019: a task's history opens the filtered view and focuses its
   expect(new URLSearchParams(router.state.location.search).get("jobId")).toBe(job.id)
 })
 
-test("AC-SCHED-001: editing from a task menu restores focus to that task on cancel", async () => {
+test("AC-SCHED-001: editing on a later task page loads its full prompt and restores focus on cancel", async () => {
   const job: ScheduledJob = { ...saved, enabled: true, nextDue: null, definition: {
-    title: "Report to edit", prompt: "Summarize reports", workspace: "/ws", agentId: "opencode:default",
+    title: "Report to edit", prompt: "测".repeat(32_000), workspace: "/ws", agentId: "opencode:default",
     mode: { kind: "single" }, schedule: { kind: "daily", time: "09:00", timeZone: "UTC" },
   } }
-  invoke.mockImplementation(async (command, { operation } = {}) => {
+  const { prompt, ...definition } = job.definition
+  const summary = { ...job, definition }
+  const first = { ...summary, id: "17821f24-b048-42e3-8fea-27072fbcab64", definition: { ...definition, title: "First page" } }
+  invoke.mockImplementation(async (command, { operation, payload } = {}) => {
     if (command !== "scheduling_request") return undefined
     if (operation === "status") return { state: "ready" }
-    if (operation === "list") return { jobs: [job], autoPaused: false }
+    if (operation === "list") return payload?.after === 40
+      ? { jobs: [summary], autoPaused: false }
+      : { jobs: [first], autoPaused: false, nextCursor: 40 }
+    if (operation === "job" && payload?.jobId === job.id) return job
     if (operation === "history") return { runs: [] }
     if (operation === "deliveryTargets") return { targets: [] }
   })
   await router.navigate("/scheduling")
   render(<RouterProvider router={router} />)
+  expect(await screen.findByRole("heading", { name: "First page" })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole("button", { name: "schedule.nextTasks" }))
   const actions = await screen.findByRole("button", { name: /schedule.moreActions.*Report to edit/ })
+  expect(screen.queryByRole("heading", { name: "First page" })).not.toBeInTheDocument()
   fireEvent.keyDown(actions, { key: "Enter" })
   fireEvent.click(await screen.findByRole("menuitem", { name: "schedule.edit" }))
-  expect(screen.getByLabelText("schedule.name")).toHaveValue("Report to edit")
+  expect(await screen.findByLabelText("schedule.name")).toHaveValue("Report to edit")
+  expect(screen.getByLabelText("schedule.prompt")).toHaveValue(prompt)
   expect(screen.getByLabelText("schedule.name")).toHaveFocus()
   expect(screen.queryByRole("tabpanel")).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "schedule.cancel" }))
   expect(screen.getByRole("button", { name: /schedule.moreActions.*Report to edit/ })).toHaveFocus()
+  fireEvent.click(screen.getByRole("button", { name: "schedule.previousTasks" }))
+  expect(await screen.findByRole("heading", { name: "First page" })).toBeInTheDocument()
   expect(invoke).not.toHaveBeenCalledWith("scheduling_request", expect.objectContaining({ operation: "save" }))
 })
 
@@ -155,8 +167,8 @@ test("AC-SCHED-019/022: a separate pending run appears before a newer history pa
   const pending = waitingRun()
   const latest = waitingRun({ id: "latest", job_title: "Recently skipped", accepted_at: pending.accepted_at + 100,
     waiting_since: null, state: "skipped", reason: "overlap" })
-  const job: ScheduledJob = { ...saved, enabled: true, nextDue: null, latestRun: latest, hasActiveRun: true, definition: {
-    title: "Server report", prompt: "Summarize reports", workspace: "/ws", agentId: "opencode:default",
+  const job: ScheduledJobSummary = { ...saved, enabled: true, nextDue: null, latestRun: latest, hasActiveRun: true, definition: {
+    title: "Server report", workspace: "/ws", agentId: "opencode:default",
     mode: { kind: "single" }, schedule: { kind: "daily", time: "09:00", timeZone: "UTC" },
   } }
   invoke.mockImplementation(async (command, { operation } = {}) => {

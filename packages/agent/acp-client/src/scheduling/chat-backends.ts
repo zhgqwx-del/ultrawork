@@ -396,6 +396,7 @@ export function createScheduledChatBackends({ manager, orchestration, teams }: D
         const prepared: PreparedTurn = {
           sessionId: preparedId, messageId, backendIdentity: profile.identity, validateBeforeSubmit,
           discard() {
+            if (attempted) return
             attempted = true
             void discardSession().catch(() => {}).finally(() => connector.dispose())
           },

@@ -295,6 +295,17 @@ export class ApiClient {
     })
   }
 
+  /** Ask a compatible OpenCode server to atomically discard an unused session. */
+  async discardEmptySession(sessionId: string, expected: {
+    directory: string; title: string; slug: string; createdAt: number; updatedAt: number
+  }): Promise<void> {
+    await this.request<unknown>(`/session/${encodeURIComponent(sessionId)}/discard_empty`, {
+      method: "POST",
+      body: JSON.stringify(expected),
+      redirect: "error",
+    }, 2_000)
+  }
+
   async updateSession(sessionId: string, updates: Partial<Session>): Promise<Session> {
     return this.request<Session>(`/session/${sessionId}`, {
       method: "PATCH",

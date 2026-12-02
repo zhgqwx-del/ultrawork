@@ -128,7 +128,7 @@ index cb12b4c52b..7e6fa7c126 100644
      }
    }
 diff --git a/packages/opencode/src/server/routes/session.ts b/packages/opencode/src/server/routes/session.ts
-index c33c5e989b..f6f11dd6d0 100644
+index c33c5e989b..761aff226f 100644
 --- a/packages/opencode/src/server/routes/session.ts
 +++ b/packages/opencode/src/server/routes/session.ts
 @@ -6,12 +6,11 @@ import z from "zod"
@@ -145,7 +145,32 @@ index c33c5e989b..f6f11dd6d0 100644
  import { Snapshot } from "@/snapshot"
  import { Log } from "../../util/log"
  import { Permission } from "@/permission"
-@@ -385,6 +384,32 @@ export const SessionRoutes = lazy(() =>
+@@ -212,6 +211,24 @@ export const SessionRoutes = lazy(() =>
+         return c.json(session)
+       },
+     )
++    .post(
++      "/:sessionID/discard_empty",
++      describeRoute({
++        summary: "Discard an unused prepared session",
++        description: "Remove the unchanged session only while it has no conversation or pending turn.",
++        operationId: "session.discard_empty",
++        responses: {
++          200: {
++            description: "Whether the unused session was removed",
++            content: { "application/json": { schema: resolver(z.boolean()) } },
++          },
++          ...errors(400),
++        },
++      }),
++      validator("param", z.object({ sessionID: SessionID.zod })),
++      validator("json", Session.DiscardEmptyInput.omit({ sessionID: true })),
++      async (c) => c.json(await SessionPrompt.discardEmpty({ ...c.req.valid("json"), ...c.req.valid("param") })),
++    )
+     .delete(
+       "/:sessionID",
+       describeRoute({
+@@ -385,6 +402,32 @@ export const SessionRoutes = lazy(() =>
          return c.json(true)
        },
      )
@@ -178,7 +203,7 @@ index c33c5e989b..f6f11dd6d0 100644
      .post(
        "/:sessionID/share",
        describeRoute({
-@@ -521,27 +546,14 @@ export const SessionRoutes = lazy(() =>
+@@ -521,27 +564,14 @@ export const SessionRoutes = lazy(() =>
        async (c) => {
          const sessionID = c.req.valid("param").sessionID
          const body = c.req.valid("json")
@@ -207,7 +232,7 @@ index c33c5e989b..f6f11dd6d0 100644
          return c.json(true)
        },
      )
-@@ -858,6 +870,58 @@ export const SessionRoutes = lazy(() =>
+@@ -858,6 +888,58 @@ export const SessionRoutes = lazy(() =>
          })
        },
      )
@@ -266,7 +291,7 @@ index c33c5e989b..f6f11dd6d0 100644
      .post(
        "/:sessionID/command",
        describeRoute({
-@@ -1021,10 +1085,13 @@ export const SessionRoutes = lazy(() =>
+@@ -1021,10 +1103,13 @@ export const SessionRoutes = lazy(() =>
        validator("json", z.object({ response: Permission.Reply })),
        async (c) => {
          const params = c.req.valid("param")
@@ -282,13 +307,60 @@ index c33c5e989b..f6f11dd6d0 100644
        },
      ),
 diff --git a/packages/opencode/test/server/session-actions.test.ts b/packages/opencode/test/server/session-actions.test.ts
-index e6dba676ce..6deffd0d66 100644
+index e6dba676ce..d4605e8b5b 100644
 --- a/packages/opencode/test/server/session-actions.test.ts
 +++ b/packages/opencode/test/server/session-actions.test.ts
-@@ -35,6 +35,27 @@ async function user(sessionID: SessionID, text: string) {
+@@ -35,6 +35,74 @@ async function user(sessionID: SessionID, text: string) {
  }
 
  describe("session action routes", () => {
++  test("discard_empty removes only the unchanged, unused session in the saved workspace", async () => {
++    await using tmp = await tmpdir({ git: true })
++    await using other = await tmpdir({ git: true })
++    await Instance.provide({
++      directory: tmp.path,
++      fn: async () => {
++        const app = Server.Default()
++        const snapshot = (session: Session.Info) => ({
++          directory: session.directory, title: session.title, slug: session.slug,
++          createdAt: session.time.created, updatedAt: session.time.updated,
++        })
++        const discard = async (session: Session.Info, expected = snapshot(session), directory = tmp.path) => {
++          const response = await app.request(`/session/${session.id}/discard_empty`, {
++            method: "POST",
++            headers: { "content-type": "application/json", "x-opencode-directory": encodeURIComponent(directory) },
++            body: JSON.stringify(expected),
++          })
++          expect(response.status).toBe(200)
++          return response.json()
++        }
++
++        const fresh = await Session.create({ title: "Scheduled report" })
++        expect(await discard(fresh, { ...snapshot(fresh), slug: "different" })).toBe(false)
++        expect(await discard(fresh, snapshot(fresh), other.path)).toBe(false)
++        expect(await discard(fresh)).toBe(true)
++        expect((await app.request(`/session/${fresh.id}`)).status).toBe(404)
++        expect(await discard(fresh)).toBe(false)
++
++        const used = await Session.create({})
++        const first = await user(used.id, "Human first turn")
++        expect(await discard(used)).toBe(false)
++        expect((await Session.messages({ sessionID: used.id }))[0].info.id).toBe(first.id)
++
++        const edited = await Session.create({})
++        await Session.setTitle({ sessionID: edited.id, title: "Renamed" })
++        expect(await discard(edited)).toBe(false)
++        expect((await Session.get(edited.id)).title).toBe("Renamed")
++
++        const parent = await Session.create({})
++        const child = await Session.create({ parentID: parent.id })
++        expect(await discard(parent)).toBe(false)
++        expect(await discard(child)).toBe(false)
++        expect((await Session.get(child.id)).parentID).toBe(parent.id)
++      },
++    })
++  })
++
 +  test("abort_turn validates the message ID and reports no matching active turn", async () => {
 +    await using tmp = await tmpdir({ git: true })
 +    await Instance.provide({
@@ -314,7 +386,7 @@ index e6dba676ce..6deffd0d66 100644
      await using tmp = await tmpdir({ git: true })
      await Instance.provide({
 diff --git a/packages/opencode/test/session/prompt-effect.test.ts b/packages/opencode/test/session/prompt-effect.test.ts
-index 6f81ffca39..8b12e6c138 100644
+index 6f81ffca39..f6b2890310 100644
 --- a/packages/opencode/test/session/prompt-effect.test.ts
 +++ b/packages/opencode/test/session/prompt-effect.test.ts
 @@ -15,6 +15,7 @@ import { Plugin } from "../../src/plugin"
@@ -358,7 +430,105 @@ index 6f81ffca39..8b12e6c138 100644
  // Config that registers a custom "test" provider with a "test-model" model
  // so Provider.getModel("test", "test-model") succeeds inside the loop.
  const cfg = {
-@@ -709,6 +729,177 @@ it.live(
+@@ -300,6 +320,97 @@ const boot = Effect.fn("test.boot")(function* (input?: { title?: string }) {
+
+ // Loop semantics
+
++it.live("discard_empty preserves a human first turn that is preparing before its message exists", () =>
++  provideTmpdirServer(
++    Effect.fnUntraced(function* () {
++      const prompt = yield* SessionPrompt.Service
++      const sessions = yield* Session.Service
++      const chat = yield* sessions.create({ title: "Scheduled report" })
++      const entered = defer<void>()
++      const release = defer<void>()
++      const get = sessions.get
++      const delayed = spyOn(sessions, "get").mockImplementationOnce((id) =>
++        Effect.promise(() => {
++          entered.resolve()
++          return release.promise
++        }).pipe(Effect.flatMap(() => get(id))),
++      )
++      const messageID = MessageID.ascending()
++      try {
++        const human = yield* prompt.prompt({
++          sessionID: chat.id, messageID, model: ref, agent: "build", noReply: true,
++          parts: [{ type: "text", text: "Human first turn" }],
++        }).pipe(Effect.forkChild)
++        yield* Effect.promise(() => entered.promise)
++        expect(yield* sessions.messages({ sessionID: chat.id })).toEqual([])
++        expect(yield* prompt.discardEmpty({
++          sessionID: chat.id, directory: chat.directory, title: chat.title, slug: chat.slug,
++          createdAt: chat.time.created, updatedAt: chat.time.updated,
++        })).toBe(false)
++        release.resolve()
++        expect((yield* Fiber.join(human)).info.id).toBe(messageID)
++        expect((yield* sessions.messages({ sessionID: chat.id }))[0].info.id).toBe(messageID)
++      } finally {
++        release.resolve()
++        delayed.mockRestore()
++      }
++    }),
++    { git: true, config: providerCfg },
++  ),
++)
++
++it.live("discard_empty rechecks for a first turn that arrived after cleanup began", () =>
++  provideTmpdirServer(
++    Effect.fnUntraced(function* () {
++      const prompt = yield* SessionPrompt.Service
++      const sessions = yield* Session.Service
++      const chat = yield* sessions.create({ title: "Scheduled report" })
++      const cleanupEntered = defer<void>()
++      const cleanupRelease = defer<void>()
++      const humanEntered = defer<void>()
++      const humanRelease = defer<void>()
++      const discardEmpty = sessions.discardEmpty
++      const get = sessions.get
++      const discardSpy = spyOn(sessions, "discardEmpty").mockImplementationOnce((input, canDiscard) =>
++        Effect.promise(() => {
++          cleanupEntered.resolve()
++          return cleanupRelease.promise
++        }).pipe(Effect.flatMap(() => discardEmpty(input, canDiscard))),
++      )
++      const getSpy = spyOn(sessions, "get").mockImplementationOnce((id) =>
++        Effect.promise(() => {
++          humanEntered.resolve()
++          return humanRelease.promise
++        }).pipe(Effect.flatMap(() => get(id))),
++      )
++      const messageID = MessageID.ascending()
++      try {
++        const cleanup = yield* prompt.discardEmpty({
++          sessionID: chat.id, directory: chat.directory, title: chat.title, slug: chat.slug,
++          createdAt: chat.time.created, updatedAt: chat.time.updated,
++        }).pipe(Effect.forkChild)
++        yield* Effect.promise(() => cleanupEntered.promise)
++        const human = yield* prompt.prompt({
++          sessionID: chat.id, messageID, model: ref, agent: "build", noReply: true,
++          parts: [{ type: "text", text: "Human first turn" }],
++        }).pipe(Effect.forkChild)
++        yield* Effect.promise(() => humanEntered.promise)
++        cleanupRelease.resolve()
++        expect(yield* Fiber.join(cleanup)).toBe(false)
++        humanRelease.resolve()
++        expect((yield* Fiber.join(human)).info.id).toBe(messageID)
++        expect((yield* sessions.messages({ sessionID: chat.id }))[0].info.id).toBe(messageID)
++      } finally {
++        cleanupRelease.resolve()
++        humanRelease.resolve()
++        discardSpy.mockRestore()
++        getSpy.mockRestore()
++      }
++    }),
++    { git: true, config: providerCfg },
++  ),
++)
++
+ it.live("loop exits immediately when last assistant has stop finish", () =>
+   provideTmpdirServer(
+     Effect.fnUntraced(function* ({ llm }) {
+@@ -709,6 +820,177 @@ it.live(
 
  // Queue semantics
 
@@ -536,7 +706,7 @@ index 6f81ffca39..8b12e6c138 100644
  it.live("concurrent loop callers get same result", () =>
    provideTmpdirInstance(
      (dir) =>
-@@ -764,9 +955,11 @@ it.live(
+@@ -764,9 +1046,11 @@ it.live(
          yield* llm.hold("first", gate.promise)
          yield* llm.text("second")
 
@@ -548,7 +718,7 @@ index 6f81ffca39..8b12e6c138 100644
              agent: "build",
              model: ref,
              parts: [{ type: "text", text: "first" }],
-@@ -796,6 +989,8 @@ it.live(
+@@ -796,6 +1080,8 @@ it.live(
            throw new Error("timed out waiting for second prompt to save")
          })
 
@@ -557,3 +727,80 @@ index 6f81ffca39..8b12e6c138 100644
          gate.resolve()
 
          const [ea, eb] = yield* Effect.all([Fiber.await(a), Fiber.await(b)])
+diff --git a/packages/opencode/src/session/index.ts b/packages/opencode/src/session/index.ts
+index 41fad1a9d4..5c59eaef68 100644
+--- a/packages/opencode/src/session/index.ts
++++ b/packages/opencode/src/session/index.ts
+@@ -12,7 +12,7 @@ import { Installation } from "../installation"
+ import { Database, NotFoundError, eq, and, gte, isNull, desc, like, inArray, lt } from "../storage/db"
+ import { SyncEvent } from "../sync"
+ import type { SQL } from "../storage/db"
+-import { SessionTable } from "./session.sql"
++import { MessageTable, SessionTable, TodoTable } from "./session.sql"
+ import { ProjectTable } from "../project/project.sql"
+ import { Storage } from "@/storage/storage"
+ import { Log } from "../util/log"
+@@ -312,6 +312,16 @@ export namespace Session {
+     }
+   }
+
++  export const DiscardEmptyInput = z.object({
++    sessionID: SessionID.zod,
++    directory: z.string().min(1),
++    slug: z.string().min(1),
++    title: z.string(),
++    createdAt: z.int().nonnegative(),
++    updatedAt: z.int().nonnegative(),
++  })
++  export type DiscardEmptyInput = z.infer<typeof DiscardEmptyInput>
++
+   export interface Interface {
+     readonly create: (input?: {
+       parentID?: SessionID
+@@ -337,6 +347,7 @@ export namespace Session {
+     readonly diff: (sessionID: SessionID) => Effect.Effect<Snapshot.FileDiff[]>
+     readonly messages: (input: { sessionID: SessionID; limit?: number }) => Effect.Effect<MessageV2.WithParts[]>
+     readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
++    readonly discardEmpty: (input: DiscardEmptyInput, canDiscard: () => boolean) => Effect.Effect<boolean>
+     readonly remove: (sessionID: SessionID) => Effect.Effect<void>
+     readonly updateMessage: <T extends MessageV2.Info>(msg: T) => Effect.Effect<T>
+     readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
+@@ -457,6 +468,30 @@ export namespace Session {
+         return rows.map(fromRow)
+       })
+
++      const discardEmpty = Effect.fn("Session.discardEmpty")(function* (input: DiscardEmptyInput, canDiscard: () => boolean) {
++        const context = yield* InstanceState.context
++        if (context.directory !== input.directory) return false
++        const cfg = yield* config.get()
++        if (Flag.OPENCODE_AUTO_SHARE || cfg.share === "auto") return false
++        // Keep the snapshot, history, and deletion in one write transaction.
++        return yield* Effect.sync(() => Database.transaction((tx) => {
++          if (!canDiscard()) return false
++          const row = tx.select().from(SessionTable).where(eq(SessionTable.id, input.sessionID)).get()
++          if (!row || row.project_id !== context.project.id || row.directory !== input.directory ||
++              row.slug !== input.slug || row.title !== input.title || row.time_created !== input.createdAt ||
++              row.time_updated !== input.updatedAt || row.parent_id !== null || row.workspace_id !== null ||
++              row.time_archived !== null || row.time_compacting !== null || row.share_url !== null ||
++              row.revert !== null || row.permission !== null || row.summary_additions !== null ||
++              row.summary_deletions !== null || row.summary_files !== null || row.summary_diffs !== null) return false
++          if (tx.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.session_id, row.id)).get() ||
++              tx.select({ id: SessionTable.id }).from(SessionTable).where(eq(SessionTable.parent_id, row.id)).get() ||
++              tx.select({ id: TodoTable.session_id }).from(TodoTable).where(eq(TodoTable.session_id, row.id)).get()) return false
++          SyncEvent.run(Event.Deleted, { sessionID: row.id, info: fromRow(row) })
++          SyncEvent.remove(row.id)
++          return true
++        }, { behavior: "immediate" }))
++      })
++
+       const remove: (sessionID: SessionID) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID: SessionID) {
+         try {
+           const session = yield* get(sessionID)
+@@ -670,6 +705,7 @@ export namespace Session {
+         diff,
+         messages,
+         children,
++        discardEmpty,
+         remove,
+         updateMessage,
+         removeMessage,

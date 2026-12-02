@@ -113,6 +113,7 @@ impl Access {
 pub(crate) enum Operation {
     Status,
     List,
+    Job,
     Enable,
     Preview,
     DeliveryTargets,
@@ -138,7 +139,21 @@ impl Route {
     fn new(operation: Operation, payload: Option<Value>) -> Result<Self, String> {
         let (method, path) = match operation {
             Operation::Status => ("GET", "/scheduling/status".into()),
-            Operation::List => ("GET", "/scheduling/jobs".into()),
+            Operation::List => match &payload {
+                None => ("GET", "/scheduling/jobs".into()),
+                Some(value) => {
+                    let after = value.get("after").and_then(Value::as_u64)
+                        .filter(|cursor| *cursor > 0)
+                        .ok_or("A valid scheduling cursor is required.")?;
+                    ("GET", format!("/scheduling/jobs?after={after}"))
+                }
+            },
+            Operation::Job => {
+                let id = payload.as_ref().and_then(|value| value.get("jobId")).and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or("A scheduling job ID is required.")?;
+                ("GET", format!("/scheduling/job?jobId={}", url_encode(id)))
+            }
             Operation::Enable => ("PUT", "/scheduling/enable".into()),
             Operation::Preview => ("POST", "/scheduling/preview".into()),
             Operation::DeliveryTargets => ("GET", "/scheduling/delivery-targets".into()),
@@ -169,7 +184,7 @@ impl Route {
             return Err("The scheduling request path is too large.".into());
         }
         let payload = if method == "GET" {
-            if payload.is_some() && !matches!(operation, Operation::History | Operation::Sessions) {
+            if payload.is_some() && !matches!(operation, Operation::History | Operation::Sessions | Operation::List | Operation::Job) {
                 return Err("This scheduling operation does not take a payload.".into());
             }
             None
@@ -367,6 +382,16 @@ mod tests {
         assert!(request.path.starts_with("/scheduling/history?jobId="));
         assert!(!request.path.contains(['\r', '\n', '&']));
         assert!(request.path.contains("%3F"));
+        let page = Route::new(Operation::List, Some(json!({"after": 40}))).unwrap();
+        assert_eq!(page.method, "GET");
+        assert_eq!(page.path, "/scheduling/jobs?after=40");
+        assert!(page.payload.is_none());
+        assert!(Route::new(Operation::List, Some(json!({"after": -40}))).is_err());
+        let job = Route::new(Operation::Job, Some(json!({"jobId": "id/?x=1"}))).unwrap();
+        assert_eq!(job.method, "GET");
+        assert_eq!(job.path, "/scheduling/job?jobId=id/%3Fx%3D1");
+        assert!(job.payload.is_none());
+        assert!(Route::new(Operation::Job, None).is_err());
         assert!(Route::new(Operation::History, Some(json!({}))).is_err());
         assert!(Route::new(Operation::Status, Some(json!({"url":"https://example.org"}))).is_err());
         assert!(Route::new(Operation::ConfirmInterruption, None).is_err());

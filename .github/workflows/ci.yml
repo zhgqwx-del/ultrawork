@@ -117,7 +117,9 @@ jobs:
           packages/agent/acp-client/src/__tests__/schedule-time.test.ts
           packages/agent/acp-client/src/__tests__/schedule-store.test.ts
           packages/agent/acp-client/src/__tests__/schedule-service.test.ts
+          packages/agent/acp-client/src/__tests__/schedule-listing.test.ts
           packages/agent/acp-client/src/__tests__/scheduled-custom-recovery.test.ts
+          packages/agent/acp-client/src/__tests__/scheduled-opencode-profile.test.ts
       - name: Scheduled task desktop contracts (Windows)
         if: runner.os == 'Windows'
         working-directory: packages/client/desktop
