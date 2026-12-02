@@ -165,11 +165,13 @@ async function probeInstalledHost(executable: string, variant: string) {
       assert.equal(context.portsRegistryPath, registryFile)
       assert.equal(context.configRoot, path.join(env.XDG_CONFIG_HOME!, identity.namespace))
       const registeredPids = new Set<number>()
+      const missing: string[] = []
       for (const [role, { name }] of Object.entries(roles)) {
         const entry = registry[role as keyof typeof roles]
         if (Number.isInteger(entry?.pid) && entry.pid > 0 && entry.identity?.pid === entry.pid) {
           const sidecarExe = canonical(entry.identity.executable)
           const userCopy = path.join(appRoot, "sidecars", name + suffix)
+          assert.equal(entry.identity.parentPid, pid, `${role} registry must record the installed host as parent`)
           if (!windows) {
             const processPath = `/proc/${entry.pid}`
             const liveExe = canonical(readlinkSync(`${processPath}/exe`))
@@ -177,16 +179,15 @@ async function probeInstalledHost(executable: string, variant: string) {
             const stat = readFileSync(`${processPath}/stat`, "utf8")
             const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)
             assert.equal(Number(fields[1]), pid, `${role} must be a direct child of the installed host`)
-            assert.equal(entry.identity.parentPid, pid, `${role} registry must record the installed host as parent`)
             assert.equal(entry.identity.startedAt, fields[19], `${role} registry must record the live process creation time`)
           }
           assert(sidecarExe === sidecars[role] || existsSync(userCopy) && sidecarExe === canonical(userCopy),
             `${role} PID ${entry.pid} runs ${sidecarExe}; expected ${sidecars[role]} or ${userCopy}`)
           ownedPids.add(entry.pid)
           registeredPids.add(entry.pid)
-        }
+        } else missing.push(role)
       }
-      assert.equal(registeredPids.size, 4, "All four packaged sidecars must be running")
+      assert.equal(registeredPids.size, 4, `Packaged sidecars missing verified identities: ${missing.join(", ") || "duplicate process IDs"}`)
       const credentials = readJson(path.join(context.configRoot, "sidecar-auth.json"))
       assert.equal(typeof credentials.username, "string")
       assert.match(credentials.password, /^[0-9a-f]{64}$/)
@@ -238,6 +239,9 @@ async function probeInstalledHost(executable: string, variant: string) {
       if (!windows) {
         try { process.kill(-pid, "SIGKILL") } catch { /* the test process group already exited */ }
       }
+      child.stdout.destroy()
+      child.stderr.destroy()
+      child.unref()
     }
     if (clean && windows) await removeFixture(appRoot)
   }
@@ -304,10 +308,15 @@ try {
   console.error(error)
   process.exitCode = 1
 } finally {
-  try {
-    await removeFixture(root)
-  } catch (error) {
-    console.error(error)
-    process.exitCode = 1
+  if (windows && process.exitCode) {
+    // An interrupted Windows launch can leave runner-owned processes with open file handles.
+    console.log(`Retained failed installation fixtures for runner cleanup: ${root}`)
+  } else {
+    try {
+      await removeFixture(root)
+    } catch (error) {
+      console.error(error)
+      process.exitCode = 1
+    }
   }
 }

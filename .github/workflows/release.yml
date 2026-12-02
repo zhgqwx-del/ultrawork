@@ -282,7 +282,7 @@ jobs:
       - name: Install candidate and verify Linux startup
         if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
         timeout-minutes: 12
-        run: dbus-run-session -- xvfb-run -a bun run --bun scripts/verify-release-install.ts .brand-build/artifacts/${{ matrix.brand == 'mywork' && 'mywork' || 'ultrawork' }}
+        run: xvfb-run -a dbus-run-session -- bun run --bun scripts/verify-release-install.ts .brand-build/artifacts/${{ matrix.brand == 'mywork' && 'mywork' || 'ultrawork' }}
 
   recheck-installer:
     name: recheck ${{ inputs.installer_platform }} installer (${{ matrix.brand }})
@@ -341,7 +341,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth dbus-x11
-          dbus-run-session -- xvfb-run -a bun run --bun scripts/verify-release-install.ts "$RUNNER_TEMP/install-artifact"
+          xvfb-run -a dbus-run-session -- bun run --bun scripts/verify-release-install.ts "$RUNNER_TEMP/install-artifact"
 
   # Version tags (v*) get a real GitHub Release page with every installer
   # attached. workflow_dispatch runs stay artifact-only (verification builds).

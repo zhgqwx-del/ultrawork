@@ -9,6 +9,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "windows")]
+#[path = "windows_process.rs"]
+mod windows_process;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
@@ -339,6 +343,52 @@ pub struct ProcessIdentity {
     pub parent_pid: Option<u32>,
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn compare_windows_creation(expected: &str, actual: &str) -> Option<bool> {
+    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    const TICKS_PER_MILLISECOND: u64 = 10_000;
+    let parse_filetime = |value: &str| value.strip_prefix("filetime:")?.parse::<u64>().ok().filter(|ticks| *ticks > 0);
+    let actual = parse_filetime(actual)?;
+    if expected.starts_with("filetime:") {
+        return Some(parse_filetime(expected)? == actual);
+    }
+    // The former CIM probe stored the JSON encoding of the creation date as a string.
+    let old = serde_json::from_str::<String>(expected).ok()?;
+    let (start, resolution) = if let Some(ms) = old.strip_prefix("/Date(").and_then(|date| date.strip_suffix(")/")) {
+        (UNIX_EPOCH.checked_add(ms.parse::<u64>().ok()?.checked_mul(TICKS_PER_MILLISECOND)?)?, TICKS_PER_MILLISECOND)
+    } else {
+        if old.ends_with("-00:00") { return None; }
+        let iso = chrono::DateTime::parse_from_rfc3339(&old).ok()?;
+        let nanos = iso.timestamp_subsec_nanos();
+        if nanos >= 1_000_000_000 || nanos % 100 != 0 { return None; }
+        let digits = old.get(19..)?.strip_prefix('.')
+            .map_or(0, |tail| tail.bytes().take_while(u8::is_ascii_digit).count());
+        if digits > 7 { return None; }
+        let seconds = u64::try_from(iso.timestamp()).ok()?;
+        let start = UNIX_EPOCH.checked_add(seconds.checked_mul(TICKS_PER_SECOND)?)?.checked_add(u64::from(nanos / 100))?;
+        // CIM_DATETIME is only microsecond-precise. A seven-digit ISO value
+        // ending in zero can still be a six-digit CIM value padded by .NET.
+        let resolution = if digits == 7 && nanos % 1_000 == 0 { 10 } else { 10u64.pow(7 - digits as u32) };
+        (start, resolution)
+    };
+    if resolution == 1 {
+        return Some(actual == start);
+    }
+    // A legacy millisecond (or similarly coarse ISO stamp) can rule out a
+    // process outside that interval. A process inside it remains ambiguous.
+    if actual < start || actual >= start.checked_add(resolution)? { Some(false) } else { None }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compare_windows_identity(expected: &ProcessIdentity, actual: &ProcessIdentity) -> Option<bool> {
+    if actual.pid != expected.pid { return Some(false); }
+    if !compare_windows_creation(&expected.started_at, &actual.started_at)? { return Some(false); }
+    // The CIM and Win32 APIs can spell the same path differently. With the
+    // same birth time and an unverified spelling we cannot classify the PID.
+    (actual.executable == expected.executable).then_some(true)
+}
+
 /// Windows PowerShell 5.1 otherwise writes redirected output using its OEM code
 /// page. JSON containing a Unicode customer path must reach serde as UTF-8.
 pub fn powershell_utf8(script: &str) -> String {
@@ -347,6 +397,12 @@ pub fn powershell_utf8(script: &str) -> String {
 
 /// A missing identity probe is not evidence of process death. None means that
 /// the platform probe itself could not establish presence and callers must wait.
+#[cfg(target_os = "windows")]
+pub fn process_present(pid: u32) -> Option<bool> {
+    windows_process::present(pid)
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn process_present(pid: u32) -> Option<bool> {
     if cfg!(target_os = "linux") {
         return match std::fs::metadata(PathBuf::from("/proc").join(pid.to_string())) {
@@ -355,19 +411,19 @@ pub fn process_present(pid: u32) -> Option<bool> {
             Err(_) => None,
         };
     }
-    if cfg!(target_os = "windows") {
-        let script = powershell_utf8(&format!("[bool](Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop)"));
-        let output = crate::sys_cmd("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().ok()?;
-        if !output.status.success() { return None; }
-        return match String::from_utf8(output.stdout).ok()?.trim() { "True" => Some(true), "False" => Some(false), _ => None };
-    }
     let output = crate::sys_cmd("ps").args(["-p", &pid.to_string(), "-o", "pid="]).output().ok()?;
     if output.status.success() { return Some(String::from_utf8(output.stdout).ok()?.trim().parse::<u32>().ok() == Some(pid)); }
     (output.status.code() == Some(1)).then_some(false)
 }
 
 /// OS identity, not a basename guess. If a platform cannot establish it, callers
-/// leave the process alone. Commands use the shared hidden-console constructor.
+/// leave the process alone.
+#[cfg(target_os = "windows")]
+pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    windows_process::inspect(pid, true).ok().flatten()
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     if cfg!(target_os = "linux") {
         let root = PathBuf::from("/proc").join(pid.to_string());
@@ -376,17 +432,6 @@ pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
         let stat = std::fs::read_to_string(root.join("stat")).ok()?;
         let rest = stat.rsplit_once(") ")?.1.split_whitespace().collect::<Vec<_>>();
         Some(ProcessIdentity { pid, executable, started_at: rest.get(19)?.to_string(), parent_pid: rest.get(1)?.parse().ok() })
-    } else if cfg!(target_os = "windows") {
-        let script = powershell_utf8(&format!("Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' | Select-Object ExecutablePath,CreationDate,ParentProcessId | ConvertTo-Json -Compress"));
-        let output = crate::sys_cmd("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().ok()?;
-        if !output.status.success() { return None; }
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-        Some(ProcessIdentity {
-            pid,
-            executable: PathBuf::from(json.get("ExecutablePath")?.as_str()?),
-            started_at: json.get("CreationDate")?.to_string(),
-            parent_pid: json.get("ParentProcessId").and_then(|v| v.as_u64()).map(|v| v as u32),
-        })
     } else {
         let query = |field: &str| -> Option<String> {
             let output = crate::sys_cmd("ps").args(["-p", &pid.to_string(), "-o", field]).output().ok()?;
@@ -403,25 +448,45 @@ pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
 }
 
+/// A live and verified match is true, a different or absent process is false,
+/// and missing permissions or an ambiguous recorded creation date yield None.
+#[cfg(target_os = "windows")]
+pub fn compare_process(expected: &ProcessIdentity) -> Option<bool> {
+    let Some(actual) = windows_process::inspect(expected.pid, false).ok()? else { return Some(false) };
+    compare_windows_identity(expected, &actual)
+}
+
+/// Terminate a verified process by its Windows handle. Returns true when the
+/// recorded process is absent, different, or was confirmed to exit.
+#[cfg(target_os = "windows")]
+pub fn terminate_windows_process(expected: &ProcessIdentity) -> bool {
+    windows_process::terminate_verified(expected)
+}
+
+#[cfg(target_os = "windows")]
+pub fn same_process(expected: &ProcessIdentity) -> bool {
+    compare_process(expected) == Some(true)
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn same_process(expected: &ProcessIdentity) -> bool {
     process_identity(expected.pid).is_some_and(|actual| {
         actual.pid == expected.pid && actual.executable == expected.executable && actual.started_at == expected.started_at
     })
 }
 
+#[cfg(target_os = "windows")]
+pub fn current_processes() -> BTreeMap<u32, Option<u32>> {
+    windows_process::current_processes().unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn current_processes() -> BTreeMap<u32, Option<u32>> {
     if cfg!(target_os = "linux") {
         return std::fs::read_dir("/proc").into_iter().flatten().filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
             .filter_map(|pid| process_identity(pid).map(|p| (pid, p.parent_pid)))
             .collect();
-    }
-    if cfg!(target_os = "windows") {
-        let script = powershell_utf8("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress");
-        let output = crate::sys_cmd("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output();
-        let Ok(output) = output else { return BTreeMap::new() };
-        let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout) else { return BTreeMap::new() };
-        return rows.into_iter().filter_map(|v| Some((v.get("ProcessId")?.as_u64()? as u32, v.get("ParentProcessId").and_then(|x| x.as_u64()).map(|x| x as u32)))).collect();
     }
     let Ok(output) = crate::sys_cmd("ps").args(["-axo", "pid=,ppid="]).output() else { return BTreeMap::new() };
     String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| {
@@ -528,6 +593,96 @@ mod tests {
     fn process_presence_distinguishes_this_process_from_an_absent_pid() {
         assert_eq!(process_present(std::process::id()), Some(true));
         assert_eq!(process_present(u32::MAX - 1), Some(false));
+    }
+
+    #[test]
+    fn windows_legacy_creation_times_compare_without_rounding_a_live_pid_into_a_match() {
+        let milliseconds = r#""/Date(1704067200123)/""#;
+        let exact = "filetime:133485408001234567";
+        assert_eq!(compare_windows_creation(exact, exact), Some(true));
+        assert_eq!(compare_windows_creation(r#""2024-01-01T01:00:00.1234567+01:00""#, exact), Some(true));
+        assert_eq!(compare_windows_creation(r#""2024-01-01T00:00:00.1234568Z""#, exact), Some(false));
+        assert_eq!(compare_windows_creation(r#""2024-01-01T00:00:00.1234560Z""#, exact), None);
+        assert_eq!(compare_windows_creation(r#""2024-01-01T00:00:00.123Z""#, exact), None);
+        assert_eq!(compare_windows_creation(milliseconds, exact), None);
+        assert_eq!(compare_windows_creation(milliseconds, "filetime:133485408001230000"), None);
+        assert_eq!(compare_windows_creation(milliseconds, "filetime:133485408001240000"), Some(false));
+        assert_eq!(compare_windows_creation(milliseconds, "filetime:133485408001229999"), Some(false));
+        assert_eq!(compare_windows_creation("null", exact), None);
+        assert_eq!(compare_windows_creation(r#""2024-01-01T00:00:00.1234567""#, exact), None);
+        let actual = ProcessIdentity {
+            pid: 123, executable: PathBuf::from(r"C:\Users\客户\mywork.exe"),
+            started_at: exact.into(), parent_pid: None,
+        };
+        let mut old = ProcessIdentity {
+            executable: PathBuf::from(r"C:\USERS\客户\MYWORK.exe"),
+            started_at: milliseconds.into(),
+            ..actual.clone()
+        };
+        assert_eq!(compare_windows_identity(&old, &actual), None);
+        old.started_at = r#""2024-01-01T00:00:00.1234567Z""#.into();
+        assert_eq!(compare_windows_identity(&old, &actual), None);
+        old.started_at = r#""/Date(1704067200124)/""#.into();
+        assert_eq!(compare_windows_identity(&old, &actual), Some(false));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_native_process_child_probe() {
+        let Ok(root) = std::env::var("ULTRAWORK_WINDOWS_PROCESS_TEST_ROOT") else { return };
+        std::fs::write(PathBuf::from(root).join("ready"), "ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_native_process_probe_preserves_unicode_and_distinguishes_legacy_presence() {
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+
+        let root = temp("windows-native-process");
+        std::fs::create_dir_all(&root).unwrap();
+        let executable = root.join("客户 é probe.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let mut child = Child(crate::sys_cmd(&executable)
+            .args(["--exact", "brand::tests::windows_native_process_child_probe"])
+            .env("ULTRAWORK_WINDOWS_PROCESS_TEST_ROOT", &root)
+            .spawn().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !root.join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(root.join("ready").exists(), "the process fixture did not start");
+        let pid = child.0.id();
+        let identity = process_identity(pid).expect("native probe must identify the spawned process");
+        assert_eq!(identity.executable.canonicalize().unwrap(), executable.canonicalize().unwrap());
+        assert_eq!(identity.parent_pid, Some(std::process::id()));
+        assert_eq!(current_processes().get(&pid), Some(&identity.parent_pid));
+        assert_eq!(process_present(pid), Some(true));
+        assert_eq!(compare_process(&identity), Some(true));
+
+        let ticks = identity.started_at.strip_prefix("filetime:").unwrap().parse::<u64>().unwrap();
+        let milliseconds = (ticks - 116_444_736_000_000_000) / 10_000;
+        let legacy = ProcessIdentity {
+            started_at: serde_json::to_string(&format!("/Date({milliseconds})/")).unwrap(),
+            ..identity.clone()
+        };
+        assert_eq!(compare_process(&legacy), None, "a live matching image with a coarse date is ambiguous");
+        assert!(!same_process(&legacy));
+        let dead = ProcessIdentity { pid: u32::MAX - 1, ..legacy.clone() };
+        assert_eq!(compare_process(&dead), Some(false), "an absent PID does not depend on legacy time precision");
+        assert!(!terminate_windows_process(&legacy), "a coarse date must not authorize termination");
+        let reused = ProcessIdentity { started_at: format!("filetime:{}", ticks - 1), ..identity.clone() };
+        assert!(terminate_windows_process(&reused), "the expected older process is already absent");
+        assert_eq!(process_present(pid), Some(true), "a newer process must be left running");
+        assert!(terminate_windows_process(&identity), "terminate by the verified handle");
+        child.0.wait().unwrap();
+        assert_eq!(process_present(pid), Some(false));
+        assert_eq!(compare_process(&legacy), Some(false));
+        drop(child);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

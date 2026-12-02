@@ -22,6 +22,8 @@ tauri-build = { version = "2", features = [] }
 # In-memory runtime for exercising real app IPC guards and shell child handles.
 # This enables existing Tauri test utilities; production features are unchanged.
 tauri = { version = "2", features = ["test"] }
+# Exercise old Windows creation timestamps in unit tests on all platforms.
+chrono = { version = "0.4.44", default-features = false, features = ["std"] }
 
 [dependencies]
 # tray-icon: close-to-background (discussions/061) needs a tray on Windows/Linux
@@ -61,6 +63,9 @@ sha2 = "0.10"
 # buttons rather than custom labels (see webview_runtime.rs).
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.16", default-features = false }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+# Convert the offsets in older process creation timestamps without losing precision.
+chrono = { version = "0.4.44", default-features = false, features = ["std"] }
 # In-app screenshot (ADR-056): ms-screenclip hands us a raw RGBA image off the
 # clipboard; encode it to a PNG file so the Windows path returns the same "temp
 # PNG path" contract as macOS/Linux. Pure-Rust, no system deps — Windows-only

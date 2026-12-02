@@ -670,7 +670,13 @@ fn reap_orphaned_sidecars() -> Result<(), String> {
     let Some(owner) = doc.get("owner").and_then(|v| serde_json::from_value::<brand::ProcessIdentity>(v.clone()).ok()) else {
         return Err("The previous runtime has no verifiable host identity; close its processes before restarting".into());
     };
-    if brand::same_process(&owner) { return Err("Another live host owns this runtime registry".into()); }
+    #[cfg(target_os = "windows")]
+    let owner_is_live = brand::compare_process(&owner).ok_or_else(||
+        format!("Cannot verify previous host PID {}; close it before restarting. No process or data was changed", owner.pid))?;
+    #[cfg(not(target_os = "windows"))]
+    let owner_is_live = brand::same_process(&owner);
+    if owner_is_live { return Err("Another live host owns this runtime registry".into()); }
+    let mut owned = Vec::new();
     for (key, _) in PORTS_JSON_SIDECARS {
         let entry = &doc[*key];
         let expected = entry.get("identity").and_then(|v| serde_json::from_value::<brand::ProcessIdentity>(v.clone()).ok());
@@ -680,10 +686,19 @@ fn reap_orphaned_sidecars() -> Result<(), String> {
             }
             continue;
         };
+        #[cfg(not(target_os = "windows"))]
         if brand::process_identity(expected.pid).is_none() && brand::process_present(expected.pid) != Some(false) {
             return Err(format!("Cannot verify previous service PID {}; no process or data was changed", expected.pid));
         }
-        if brand::same_process(&expected) && !terminate_verified_process(&expected) {
+        #[cfg(target_os = "windows")]
+        let is_owned = brand::compare_process(&expected).ok_or_else(||
+            format!("Cannot verify previous service PID {}; close it before restarting. No process or data was changed", expected.pid))?;
+        #[cfg(not(target_os = "windows"))]
+        let is_owned = brand::same_process(&expected);
+        if is_owned { owned.push(expected); }
+    }
+    for expected in owned {
+        if !terminate_verified_process(&expected) {
             return Err(format!("Owned residual service {} could not be stopped; no files were replaced", expected.pid));
         }
     }
@@ -943,6 +958,7 @@ fn process_is_sidecar(pid: u32, name: &str) -> bool {
 
 /// Terminate a process by PID using the platform-native killer
 /// (`taskkill /F` on Windows, `kill` on Unix).
+#[cfg(any(not(target_os = "windows"), test))]
 fn kill_pid(pid: u32) {
     if cfg!(target_os = "windows") {
         sys_cmd("taskkill").args(["/F", "/PID", &pid.to_string()]).output().ok();
@@ -951,6 +967,12 @@ fn kill_pid(pid: u32) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn terminate_verified_process(expected: &brand::ProcessIdentity) -> bool {
+    brand::terminate_windows_process(expected)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn terminate_verified_process(expected: &brand::ProcessIdentity) -> bool {
     if !brand::same_process(expected) { return true; }
     kill_pid(expected.pid);
@@ -959,8 +981,7 @@ fn terminate_verified_process(expected: &brand::ProcessIdentity) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     if brand::same_process(expected) {
-        if cfg!(target_os = "windows") { kill_pid(expected.pid); }
-        else { sys_cmd("kill").args(["-KILL", &expected.pid.to_string()]).output().ok(); }
+        sys_cmd("kill").args(["-KILL", &expected.pid.to_string()]).output().ok();
     }
     !brand::same_process(expected)
 }
@@ -1189,6 +1210,7 @@ fn sidecar_exit_confirmed(entry: &SidecarEntry) -> bool {
 
 fn request_sidecar_stop(entry: &SidecarEntry) {
     if sidecar_exit_confirmed(entry) { return; }
+    #[cfg(not(target_os = "windows"))]
     if let Some(expected) = &entry.identity {
         if brand::same_process(expected) {
             println!("[shutdown] Signalling owned sidecar pid {} (port {})", expected.pid, entry.port);
