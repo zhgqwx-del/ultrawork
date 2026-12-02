@@ -17,6 +17,19 @@ on:
         type: choice
         options: [all, default, mywork]
         default: all
+      installer_artifact_run:
+        description: Existing manual Release run ID for installer verification only
+        type: string
+        required: false
+      installer_platform:
+        description: Platform to verify from the existing manual Release run
+        type: choice
+        options: [linux, windows]
+        default: linux
+      artifact_sha:
+        description: Exact commit that produced the selected installers
+        type: string
+        required: false
 
 jobs:
   # Guard: on a version tag (v*), the tag MUST match the version baked into the
@@ -28,6 +41,7 @@ jobs:
   # expensive cross-platform build. workflow_dispatch runs carry no tag → skip.
   guard:
     name: guard (tag == file version)
+    if: github.event_name != 'workflow_dispatch' || inputs.installer_artifact_run == ''
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -269,6 +283,65 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && runner.os == 'Linux'
         timeout-minutes: 12
         run: dbus-run-session -- xvfb-run -a bun run --bun scripts/verify-release-install.ts .brand-build/artifacts/${{ matrix.brand == 'mywork' && 'mywork' || 'ultrawork' }}
+
+  recheck-installer:
+    name: recheck ${{ inputs.installer_platform }} installer (${{ matrix.brand }})
+    if: github.event_name == 'workflow_dispatch' && inputs.installer_artifact_run != ''
+    runs-on: ${{ inputs.installer_platform == 'windows' && 'windows-latest' || 'ubuntu-22.04' }}
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        brand: ${{ fromJSON(inputs.brand == 'all' && '["ultrawork","mywork"]' || inputs.brand == 'mywork' && '["mywork"]' || '["ultrawork"]') }}
+    steps:
+      - name: Verify installer provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.installer_artifact_run }}
+          SOURCE_SHA: ${{ inputs.artifact_sha }}
+          REPO_ID: ${{ github.repository_id }}
+          ARTIFACT: ${{ matrix.brand }}-${{ inputs.installer_platform }}-x64
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[1-9][0-9]{0,14}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Provide a manual Release run ID and its full commit SHA."
+            exit 1
+          }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg sha "$SOURCE_SHA" --argjson repo "$REPO_ID" '
+              .event == "workflow_dispatch" and .path == ".github/workflows/release.yml" and
+              .head_sha == $sha and .repository.id == $repo and .head_repository.id == $repo'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?name=$ARTIFACT" |
+            jq -er --arg name "$ARTIFACT" --arg sha "$SOURCE_SHA" --argjson run "$SOURCE_RUN" '
+              [.artifacts[] | select(.name == $name and (.expired | not) and
+                .workflow_run.id == $run and .workflow_run.head_sha == $sha)] |
+              if length == 1 then .[0] | "Artifact \(.id), archive \(.digest)"
+              else error("Expected exactly one matching, unexpired installer artifact") end'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.12
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.installer_artifact_run }}
+          name: ${{ matrix.brand }}-${{ inputs.installer_platform }}-x64
+          path: ${{ runner.temp }}/install-artifact
+      - run: bun install --frozen-lockfile
+      - name: Install candidate and verify Windows startup
+        if: runner.os == 'Windows'
+        run: bun run --bun scripts/verify-release-install.ts "$env:RUNNER_TEMP/install-artifact"
+      - name: Install candidate and verify Linux startup
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth dbus-x11
+          dbus-run-session -- xvfb-run -a bun run --bun scripts/verify-release-install.ts "$RUNNER_TEMP/install-artifact"
 
   # Version tags (v*) get a real GitHub Release page with every installer
   # attached. workflow_dispatch runs stay artifact-only (verification builds).

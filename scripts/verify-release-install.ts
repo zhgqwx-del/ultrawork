@@ -5,7 +5,7 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { parseBrandIdentity } from "../packages/core/brand/src/index"
@@ -42,7 +42,7 @@ const roles = {
   acp: { name: "acp-client", health: "/acp/health" },
 } as const
 
-interface ProcessIdentity { pid: number; executable: string }
+interface ProcessIdentity { pid: number; executable: string; startedAt: string; parentPid: number | null }
 interface RegistryEntry { pid: number; port: number; identity: ProcessIdentity }
 type Registry = Record<keyof typeof roles, RegistryEntry> & {
   owner: ProcessIdentity
@@ -83,6 +83,12 @@ async function waitFor<T>(description: string, timeout: number, inspect: () => P
     await Bun.sleep(250)
   }
   throw new Error(`Timed out waiting for ${description}: ${last}`, { cause: last })
+}
+
+async function removeFixture(directory: string): Promise<void> {
+  await waitFor(`removing the installer test directory ${directory}`, 15_000, () => {
+    rmSync(directory, { recursive: true, force: true })
+  })
 }
 
 function alive(pid: number): boolean {
@@ -164,8 +170,18 @@ async function probeInstalledHost(executable: string, variant: string) {
         if (Number.isInteger(entry?.pid) && entry.pid > 0 && entry.identity?.pid === entry.pid) {
           const sidecarExe = canonical(entry.identity.executable)
           const userCopy = path.join(appRoot, "sidecars", name + suffix)
+          if (!windows) {
+            const processPath = `/proc/${entry.pid}`
+            const liveExe = canonical(readlinkSync(`${processPath}/exe`))
+            assert.equal(sidecarExe, liveExe, `${role} registry must record the live executable for PID ${entry.pid}`)
+            const stat = readFileSync(`${processPath}/stat`, "utf8")
+            const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)
+            assert.equal(Number(fields[1]), pid, `${role} must be a direct child of the installed host`)
+            assert.equal(entry.identity.parentPid, pid, `${role} registry must record the installed host as parent`)
+            assert.equal(entry.identity.startedAt, fields[19], `${role} registry must record the live process creation time`)
+          }
           assert(sidecarExe === sidecars[role] || existsSync(userCopy) && sidecarExe === canonical(userCopy),
-            `${role} must run from the installer or its own runtime copy`)
+            `${role} PID ${entry.pid} runs ${sidecarExe}; expected ${sidecars[role]} or ${userCopy}`)
           ownedPids.add(entry.pid)
           registeredPids.add(entry.pid)
         }
@@ -211,7 +227,10 @@ async function probeInstalledHost(executable: string, variant: string) {
     clean = true
     console.log(`PASS ${variant}: ${windows ? "test-owned process tree terminated" : "SIGTERM removed the registry and all four sidecars"}`)
   } catch (error) {
+    console.error(error)
     if (log) console.error(log)
+    const acpLog = path.join(env.XDG_DATA_HOME!, identity.namespace, "log", "sidecar", "acp-client.log")
+    if (existsSync(acpLog)) console.error(readFileSync(acpLog, "utf8").slice(-8000))
     throw error
   } finally {
     if (!clean) {
@@ -220,7 +239,7 @@ async function probeInstalledHost(executable: string, variant: string) {
         try { process.kill(-pid, "SIGKILL") } catch { /* the test process group already exited */ }
       }
     }
-    if (clean && windows) rmSync(appRoot, { recursive: true, force: true, maxRetries: 5 })
+    if (clean && windows) await removeFixture(appRoot)
   }
 }
 
@@ -281,6 +300,14 @@ async function windowsInstall() {
 try {
   if (windows) await windowsInstall()
   else await linuxInstall()
+} catch (error) {
+  console.error(error)
+  process.exitCode = 1
 } finally {
-  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  try {
+    await removeFixture(root)
+  } catch (error) {
+    console.error(error)
+    process.exitCode = 1
+  }
 }
