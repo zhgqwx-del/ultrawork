@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Ultrawork 和 MyWork 增加桌面定时任务候选。支持从聊天打开计划草稿、按保存的工作区与 Agent 执行文本任务、试跑、暂停、定向停止、运行历史和原会话答复。
+
 ### Changed
 
 - 接入 STDD/SDD 研发协作流程，补齐需求、设计、研发和测试的交接模板，并在文档 CI 中校验现行规格的需求与验收场景。

@@ -9,6 +9,8 @@ import {
   WorkspaceSelectorPage,
 } from "@/pages"
 import { AlertTriangle, RefreshCw } from "lucide-react"
+import { ScheduledTasksPage } from "@/pages/ScheduledTasks"
+import { SCHEDULED_TASKS_PATH } from "@/lib/scheduling-client"
 
 function RouteErrorFallback() {
   const error = useRouteError() as Error | null
@@ -54,6 +56,10 @@ export const router = createBrowserRouter([
       {
         path: "/settings",
         element: <SettingsPage />,
+      },
+      {
+        path: SCHEDULED_TASKS_PATH,
+        element: <ScheduledTasksPage />,
       },
       {
         path: "/orchestration",

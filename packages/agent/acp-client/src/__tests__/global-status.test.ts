@@ -119,6 +119,89 @@ describe("global session.status stream (discussions/022 §8)", () => {
     })
   }, 20_000)
 
+  it("AC-SCHED-022: replays a pending permission only in its own session after reconnect", async () => {
+    await withTmpDataDir(async () => {
+      const owner = "ses_permission_owner"
+      const other = "ses_permission_other"
+      const manager = new ACPManager([CONFIG, { ...CONFIG, id: "other" }])
+      let turn: ReturnType<ACPManager["prompt"]> | undefined
+      let pendingId: string | undefined
+      try {
+        await manager.createSession("mock", tmpdir(), owner)
+        await manager.createSession("other", tmpdir(), other)
+        const asked = Promise.withResolvers<string>()
+        const initial = manager.subscribe(owner, (event) => {
+          if (event.type === "permission.asked") {
+            pendingId = event.properties.id
+            asked.resolve(event.properties.id)
+          }
+        })
+        turn = manager.prompt(owner, "list the files")
+        const id = await asked.promise
+        initial()
+        const replay: UwSSEEvent[] = []
+        const unrelated: UwSSEEvent[] = []
+        const offOwner = manager.subscribe(owner, (event) => replay.push(event))
+        const offOther = manager.subscribe(other, (event) => unrelated.push(event))
+        expect(replay).toEqual([expect.objectContaining({
+          type: "permission.asked", properties: expect.objectContaining({ id, sessionID: owner }),
+        })])
+        expect(unrelated).toEqual([])
+        expect(manager.replyPermission(other, id, "once")).toBeFalse()
+        expect(manager.replyPermission(owner, id, "once")).toBeTrue()
+        await turn
+        expect(manager.replyPermission(owner, id, "once")).toBeFalse()
+        offOwner()
+        offOther()
+        const finished = manager.subscribe(owner, () => { throw new Error("Replayed a resolved permission") })
+        finished()
+      } finally {
+        if (pendingId) manager.replyPermission(owner, pendingId, "reject")
+        await turn?.catch(() => {})
+        await manager.shutdown()
+      }
+    })
+  }, 20_000)
+
+  it("AC-SCHED-022: a pre-restart reply cannot resolve a new permission in the restored session", async () => {
+    await withTmpDataDir(async () => {
+      const sessionId = "ses_permission_restart"
+      async function promptAndResolve(manager: ACPManager, staleId?: string) {
+        const asked = Promise.withResolvers<string>()
+        const unsubscribe = manager.subscribe(sessionId, (event) => {
+          if (event.type === "permission.asked") asked.resolve(event.properties.id)
+        })
+        const turn = manager.prompt(sessionId, "list the files")
+        const id = await asked.promise
+        try {
+          if (staleId) {
+            expect(id).not.toBe(staleId)
+            expect(manager.replyPermission(sessionId, staleId, "once")).toBeFalse()
+          }
+        } finally {
+          manager.replyPermission(sessionId, id, "reject")
+          unsubscribe()
+          await turn
+        }
+        return id
+      }
+      const initial = new ACPManager([CONFIG])
+      let initialId: string
+      try {
+        await initial.createSession("mock", tmpdir(), sessionId)
+        initialId = await promptAndResolve(initial)
+      } finally {
+        await initial.shutdown()
+      }
+      const resumed = new ACPManager([CONFIG])
+      try {
+        await promptAndResolve(resumed, initialId)
+      } finally {
+        await resumed.shutdown()
+      }
+    })
+  }, 20_000)
+
   it("unsubscribeGlobal stops further status delivery", async () => {
     await withTmpDataDir(async () => {
       const SID = "ses_unsub"

@@ -1,14 +1,15 @@
 // sidebar-extensions.e2e.ts — REAL-APP behavioral proof for the sidebar
-// capability-extension quick-access shortcuts (Connectors / Skills / Tools /
-// Channels + search-last).
+// task navigation and capability-extension shortcuts.
 //
 // jsdom can't prove routing/navigation intent end-to-end; this drives the REAL
 // rendered LeftSidebar in a real browser and asserts that clicking each shortcut
 // deep-links to the CORRECT settings section (the section's nav button goes
-// active). It also asserts the expected top-row order and that search sits last.
+// active). The browser also checks the navigation stack, history search and
+// narrow-window fit.
 //
 //   cd packages/client/desktop && bun run --bun e2e/sidebar-extensions.e2e.ts
 //   E2E_ENGINE=webkit bun run --bun e2e/sidebar-extensions.e2e.ts   <- WKWebView engine
+//   E2E_SIDEBAR_PREVIEW=/tmp/sidebar bun run --bun e2e/sidebar-extensions.e2e.ts
 //
 // Run BOTH engines: Chromium = Windows WebView2 family, WebKit = macOS/Linux
 // WKWebView — the feature ships to all three.
@@ -17,6 +18,7 @@ import { chromium, webkit, type Browser, type Page } from "playwright-core"
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { SCHEDULED_TASKS_PATH } from "../src/lib/scheduling-client"
 
 const DIR = import.meta.dir
 const DESKTOP = join(DIR, "..")
@@ -24,9 +26,8 @@ const ARCH = process.arch === "arm64" ? "aarch64" : "x86_64"
 const OPENCODE = join(DESKTOP, "src-tauri/binaries", `opencode-server-${ARCH}-apple-darwin`)
 const BUN = process.execPath
 const PW = "sidebar-extensions-e2e-pw"
-const OC = 4096
 
-// Expected top-row order (matches EXTENSION_ENTRIES) and the settings section
+// Expected menu order (matches EXTENSION_ENTRIES) and the settings section
 // each shortcut must activate. Labels are the English i18n values (config below
 // pins language:"en"). `nav` is the exact text of the settings left-nav button
 // that must become active after the click.
@@ -54,8 +55,14 @@ writeFileSync(join(tmp, ".config/ultrawork/opencode.json"), JSON.stringify({
   model: "myqwen/qwen3.7-max",
   provider: { myqwen: { name: "MyQwen", npm: "@ai-sdk/openai-compatible", options: { baseURL: "https://example.invalid/v1", apiKey: "unused-no-prompt-sent" }, models: { "qwen3.7-max": { id: "qwen3.7-max", name: "Qwen3.7 Max", tool_call: true } } } },
 }))
-const env = { HOME: tmp, XDG_CONFIG_HOME: join(tmp, ".config"), XDG_DATA_HOME: join(tmp, ".local/share") }
+const env = {
+  HOME: tmp, XDG_CONFIG_HOME: join(tmp, ".config"), XDG_DATA_HOME: join(tmp, ".local/share"),
+  XDG_CACHE_HOME: join(tmp, ".cache"), XDG_STATE_HOME: join(tmp, ".local/state"),
+  OPENCODE_TEST_HOME: tmp, OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
+  OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+}
 const auth = "Basic " + Buffer.from(`opencode:${PW}`).toString("base64")
+const titles = ["Plan the next release", "Review weekly notes"] as const
 
 const results: string[] = []
 const check = (name: string, ok: boolean, detail: string) => {
@@ -79,14 +86,30 @@ async function activeSettingsSection(page: Page): Promise<string | null> {
 
 let browser: Browser | undefined
 let allPass = true
+// Own every endpoint the test can reach so it can run alongside a desktop app.
+const reserve = () => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("fixture", { status: 503 }) })
+const opencodeReservation = reserve()
+const viteReservation = reserve()
+const auxiliary = reserve()
+const ports = { opencode: opencodeReservation.port!, gateway: auxiliary.port!, knowledge: auxiliary.port!, acp: auxiliary.port! }
+const origin = `http://127.0.0.1:${viteReservation.port}`
 try {
-  if (await fetch(`http://127.0.0.1:${OC}/global/health`, { headers: { authorization: auth } }).then((r) => r.ok).catch(() => false)) {
-    throw new Error(`port ${OC} already serving — kill the stale process first (lsof -ti tcp:${OC} | xargs kill -9)`)
+  opencodeReservation.stop()
+  spawn([OPENCODE, "serve", "--port", String(ports.opencode)], { ...env, OPENCODE_SERVER_PASSWORD: PW, OPENCODE_APP_NAME: "ultrawork" }, ws)
+  await poll("opencode", async () => (await fetch(`http://127.0.0.1:${ports.opencode}/global/health`, { headers: { authorization: auth } })).ok)
+  for (const title of titles) {
+    const created = await fetch(`http://127.0.0.1:${ports.opencode}/session`, {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json", "x-opencode-directory": encodeURIComponent(ws) },
+      body: JSON.stringify({ title }),
+    })
+    if (!created.ok) throw new Error(`could not seed OpenCode session (HTTP ${created.status})`)
   }
-  spawn([OPENCODE, "serve", "--port", String(OC)], { ...env, OPENCODE_SERVER_PASSWORD: PW, OPENCODE_APP_NAME: "ultrawork" })
-  await poll("opencode", async () => (await fetch(`http://127.0.0.1:${OC}/global/health`, { headers: { authorization: auth } })).ok)
-  spawn([BUN, "run", "dev"], {}, DESKTOP)
-  await poll("vite", async () => (await fetch("http://localhost:1420/")).ok)
+  viteReservation.stop()
+  spawn([BUN, "run", "dev", "--host", "127.0.0.1", "--port", new URL(origin).port], {
+    E2E_OPENCODE_PORT: String(ports.opencode), E2E_GATEWAY_PORT: String(ports.gateway), E2E_KNOWLEDGE_PORT: String(ports.knowledge),
+  }, DESKTOP)
+  await poll("vite", async () => (await fetch(origin)).ok)
 
   const engine = process.env.E2E_ENGINE === "webkit" ? "webkit" : "chrome"
   console.log(`=== engine: ${engine} ===`)
@@ -94,10 +117,12 @@ try {
     ? await webkit.launch({ headless: true })
     : await chromium.launch({ channel: "chrome", headless: true })
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
-  await page.addInitScript(({ ws, pw }) => {
+  page.setDefaultTimeout(5000)
+  await page.addInitScript(({ ws, pw, ports }) => {
     const handlers: Record<string, any> = {
       check_directory_exists: () => true, ensure_default_workspace: () => ws, login_shell_path: () => "",
       scan_workspace_changes: () => [], get_sidecar_credentials: () => ({ username: "opencode", password: pw }),
+      get_sidecar_ports: () => ports,
       check_cli_connectors: () => [], "plugin:opener|open_url": () => null,
       "plugin:event|listen": () => 0, "plugin:event|unlisten": () => null,
     }
@@ -106,65 +131,123 @@ try {
     window.__TAURI_INTERNALS__ = { invoke: async (c: string, a: any) => handlers[c] ? handlers[c](a) : null, transformCallback: (cb: any) => cb, metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } }
     // @ts-ignore
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} }
-    localStorage.setItem("ultrawork-config", JSON.stringify({ apiBaseUrl: "http://127.0.0.1:4096", apiUsername: "opencode", apiPassword: pw, language: "en" }))
+    if (!localStorage.getItem("ultrawork-config")) {
+      localStorage.setItem("ultrawork-config", JSON.stringify({ apiBaseUrl: "", apiUsername: "opencode", apiPassword: pw, language: "en" }))
+    }
     localStorage.setItem("workspace_path", ws)
-  }, { ws, pw: PW })
-  await page.goto("http://localhost:1420/", { waitUntil: "domcontentloaded" })
+  }, { ws, pw: PW, ports })
+  await page.goto(origin, { waitUntil: "domcontentloaded" })
 
   // Sidebar chrome must render (expanded by default).
   await poll("sidebar renders", async () => (await page.locator("aside").count()) > 0)
 
-  // --- Top-row ORDER: within the action <nav>, the icon buttons carry aria-labels
-  // in the intended order: New Task, then the four extensions, then Search last. ---
-  const rowLabels = await page.evaluate(() => {
-    const aside = document.querySelector("aside")
-    if (!aside) return []
-    const nav = aside.querySelector("nav")
-    if (!nav) return []
-    return Array.from(nav.querySelectorAll("button"))
-      .map((b) => b.getAttribute("aria-label") || "")
-      .filter((s) => s.length > 0)
-  })
-  // New Task has no aria-label (tooltip only) in expanded mode; assert the four
-  // extensions appear in order and Search-ish utility is not among the four.
-  const extPart = rowLabels.filter((l) => ["Channels", "Connectors", "Skills", "Tools"].includes(l))
-  allPass = check("top row order = Channels, Connectors, Skills, Tools", JSON.stringify(extPart) === JSON.stringify(["Channels", "Connectors", "Skills", "Tools"]), extPart.join(",")) && allPass
-
-  // --- RESPONSIVE: the six-icon action row must fit the fixed-width rail with no
-  // horizontal overflow, and every icon must sit inside the <aside> bounds. The
-  // sidebar is fixed-width chrome (it does not reflow with the viewport), so this
-  // is measured on the real render, then re-measured at a small viewport to prove
-  // the rail width — and the fit — are viewport-independent. ---
-  const measureRow = () => page.evaluate(() => {
+  const measureRows = () => page.evaluate(() => {
     const aside = document.querySelector("aside")
     const nav = aside?.querySelector("nav")
     if (!aside || !nav) return { ok: false as const }
     const asideRect = aside.getBoundingClientRect()
-    const btns = Array.from(nav.querySelectorAll("button"))
-    const rects = btns.map((b) => b.getBoundingClientRect())
+    const navRect = nav.getBoundingClientRect()
+    const actions = Array.from(nav.querySelectorAll("button,a"))
+    const rects = actions.map((action) => action.getBoundingClientRect())
     return {
       ok: true as const,
       asideW: Math.round(asideRect.width),
-      buttons: btns.length,
+      labels: actions.map((action) => action.getAttribute("aria-label") || action.textContent?.trim()),
+      rows: Array.from(new Set(rects.map((rect) => Math.round(rect.top)))),
       overflow: nav.scrollWidth - nav.clientWidth,
-      allInside: rects.every((r) => r.left >= asideRect.left - 0.5 && r.right <= asideRect.right + 0.5),
+      sameWidth: rects.every((r) => Math.abs(r.left - navRect.left) <= 1 && Math.abs(r.right - navRect.right) <= 1),
     }
   })
-  const big = await measureRow()
-  allPass = check("action row: 6 buttons (new-task + 4 ext + search)", big.ok && big.buttons === 6, String(big.buttons)) && allPass
-  allPass = check("action row: no horizontal overflow (fits w-64 rail)", big.ok && big.overflow <= 1, big.ok ? `overflow=${big.overflow}px, asideW=${big.asideW}` : "no nav") && allPass
-  allPass = check("action row: all icons inside <aside> bounds", big.ok && big.allInside, String(big.ok && big.allInside)) && allPass
+  const big = await measureRows()
+  const expected = ["New Task", "Scheduled Tasks", "Extensions"]
+  allPass = check("one labeled column for task actions and extensions", big.ok && JSON.stringify(big.labels) === JSON.stringify(expected), big.labels?.join(", ") ?? "no nav") && allPass
+  allPass = check("three rows share the same horizontal margins", big.ok && big.rows.length === 3 && big.overflow <= 1 && big.sameWidth, big.ok ? `rows=${big.rows.join(",")}, overflow=${big.overflow}px, asideW=${big.asideW}` : "no nav") && allPass
 
   await page.setViewportSize({ width: 900, height: 600 })
-  const small = await measureRow()
-  allPass = check("small viewport (900x600): rail width unchanged, still fits", small.ok && small.asideW === big.asideW && small.overflow <= 1 && small.allInside, small.ok ? `asideW=${small.asideW}, overflow=${small.overflow}` : "no nav") && allPass
+  const small = await measureRows()
+  allPass = check("small viewport (900x600): navigation stack fits", small.ok && small.rows.length === 3 && small.asideW === big.asideW && small.overflow <= 1 && small.sameWidth, small.ok ? `asideW=${small.asideW}, overflow=${small.overflow}` : "no nav") && allPass
   await page.setViewportSize({ width: 1280, height: 800 })
 
-  // --- Each shortcut deep-links to the CORRECT settings section ---
+  const scheduled = page.locator("aside").getByRole("link", { name: "Scheduled Tasks" })
+  const normalBackground = await scheduled.evaluate((link) => getComputedStyle(link).backgroundColor)
+  await scheduled.click()
+  await poll("scheduled route", async () => await scheduled.getAttribute("aria-current") === "page")
+  await page.mouse.move(800, 300)
+  await poll("scheduled active styling", async () => await scheduled.evaluate((link) => getComputedStyle(link).backgroundColor) !== normalBackground)
+  allPass = check("scheduled link routes and highlights", new URL(page.url()).pathname === SCHEDULED_TASKS_PATH && await scheduled.getAttribute("aria-current") === "page", page.url()) && allPass
+  await page.locator("aside").getByRole("button", { name: "New Task" }).click()
+  await poll("new task returns home", async () => new URL(page.url()).pathname === "/")
+
+  const aside = page.locator("aside")
+  const history = aside.getByRole("region", { name: "History" })
+  const search = history.getByRole("button", { name: "Search" })
+  const searchInput = history.getByRole("textbox")
+  await history.getByText(titles[0], { exact: true }).waitFor()
+  await history.getByText(titles[1], { exact: true }).waitFor()
+  allPass = check("search belongs to the history region", await search.isVisible() && await aside.locator("nav").getByRole("button", { name: "Search" }).count() === 0, "history has the only search control") && allPass
+  await search.click()
+  await searchInput.waitFor()
+  allPass = check("opening history search focuses its input", await searchInput.evaluate((input) => input === document.activeElement), "search input owns focus") && allPass
+  await searchInput.fill(titles[0])
+  await history.getByText(titles[1], { exact: true }).waitFor({ state: "hidden" })
+  allPass = check("search filters the history list", await history.getByText(titles[0], { exact: true }).isVisible(), titles[0]) && allPass
+  await page.mouse.click(800, 300)
+  allPass = check("clicking outside preserves an active filter", await searchInput.inputValue() === titles[0], titles[0]) && allPass
+  await page.keyboard.press("ControlOrMeta+f")
+  allPass = check("Find focuses and selects the current query", await searchInput.evaluate((input: HTMLInputElement) =>
+    input === document.activeElement && input.selectionStart === 0 && input.selectionEnd === input.value.length), "query is ready to replace") && allPass
+  await history.getByRole("button", { name: "Clear search", exact: true }).click()
+  await history.getByText(titles[1], { exact: true }).waitFor()
+  allPass = check("clear resets the filter and keeps the field focused", await searchInput.evaluate((input: HTMLInputElement) =>
+    input === document.activeElement && !input.value), "empty input owns focus") && allPass
+  await page.mouse.click(800, 300)
+  await searchInput.waitFor({ state: "hidden" })
+  allPass = check("clicking outside closes an empty search", await search.getAttribute("aria-expanded") === "false", "history is unfiltered") && allPass
+  await search.click()
+  await history.getByRole("heading", { name: "History", exact: true }).click()
+  await searchInput.waitFor({ state: "hidden" })
+  allPass = check("clicking the history heading closes an empty search", await search.getAttribute("aria-expanded") === "false", "heading is outside the search controls") && allPass
+  await search.click()
+  await searchInput.press("Tab")
+  await searchInput.waitFor({ state: "hidden" })
+  allPass = check("leaving an empty search with Tab closes it", await search.getAttribute("aria-expanded") === "false", "keyboard focus moved on") && allPass
+  await page.getByRole("button", { name: "Toggle sidebar", exact: true }).click()
+  await history.waitFor({ state: "hidden" })
+  await page.keyboard.press("ControlOrMeta+f")
+  await searchInput.waitFor()
+  await searchInput.fill(titles[0])
+  await searchInput.press("Escape")
+  await searchInput.waitFor({ state: "hidden" })
+  await history.getByText(titles[1], { exact: true }).waitFor()
+  allPass = check("Find opens a collapsed sidebar and Escape restores it to unfiltered history", await search.evaluate((button) =>
+    button === document.activeElement && button.getAttribute("aria-expanded") === "false"), "history trigger owns focus") && allPass
+  await search.click()
+  await searchInput.waitFor()
+  const openRow = history.locator("[data-session-row]").filter({ hasText: titles[0] })
+  const expectedSession = await openRow.getAttribute("data-session-row")
+  await openRow.click()
+  await poll("clicking a history row while an empty field is open picks the intended session", async () =>
+    new URL(page.url()).pathname === `/session/${expectedSession}`)
+  allPass = check("closing the empty search still opens the row clicked", !await searchInput.isVisible(), titles[0]) && allPass
+  await aside.getByRole("button", { name: "New Task", exact: true }).click()
+  await poll("new task returns home", async () => new URL(page.url()).pathname === "/")
+
+  const extensions = aside.getByRole("button", { name: "Extensions" })
+  const menu = page.getByRole("menu")
+  await extensions.focus()
+  await extensions.press("Enter")
+  await menu.waitFor()
+  const menuItems = await menu.getByRole("menuitem").allTextContents()
+  allPass = check("extension menu opens from the keyboard with all four destinations", JSON.stringify(menuItems.map((value) => value.trim())) === JSON.stringify(ENTRIES.map(({ label }) => label)), menuItems.join(", ")) && allPass
+  await page.keyboard.press("Escape")
+  await menu.waitFor({ state: "hidden" })
+  await poll("Radix restores focus after closing the menu", () => extensions.evaluate((button) => button === document.activeElement), 5000)
+  allPass = check("Escape closes the menu and returns focus", await extensions.evaluate((button) => button === document.activeElement), "trigger owns focus") && allPass
+
+  // Each menu item must open the matching Settings section from the expanded sidebar.
   for (const { label, nav } of ENTRIES) {
-    // Click the sidebar shortcut (expanded row on first pass, then the collapsed
-    // rail once we're on /settings — same aria-label either way).
-    await page.locator("aside").getByRole("button", { name: label, exact: true }).first().click()
+    await extensions.click()
+    await menu.getByRole("menuitem", { name: label, exact: true }).click()
     await poll(`settings nav after ${label}`, async () => (await page.locator('nav[class*="w-56"]').count()) > 0)
     // The settings page must show and the target section must be the active one.
     let active: string | null = null
@@ -172,12 +255,21 @@ try {
     allPass = check(`click "${label}" → settings section "${nav}" active`, active === nav, String(active)) && allPass
     const url = page.url()
     allPass = check(`click "${label}" → url is /settings`, url.includes("/settings"), url) && allPass
+    if (label !== ENTRIES.at(-1)?.label) {
+      await aside.getByRole("button", { name: "New Task" }).click()
+      await poll("settings rail returns home", async () => new URL(page.url()).pathname === "/")
+    }
   }
 
   // --- NEGATIVE CONTROL: the detector isn't vacuously true. A section we never
   // navigate to (Models) must NOT read as active at the end (we ended on Tools). ---
   const endActive = await activeSettingsSection(page)
   allPass = check("negative control: 'Models' is NOT the active section (ended on Tools)", endActive !== "Models" && endActive === "Tools", String(endActive)) && allPass
+  for (const { label } of ENTRIES) {
+    await aside.getByRole("button", { name: label, exact: true }).waitFor()
+  }
+  await aside.getByRole("button", { name: "Channels", exact: true }).click()
+  await poll("collapsed channel shortcut routes directly", async () => await activeSettingsSection(page) === "Channels")
 
   // --- COLLAPSED-RAIL vertical fit: on /settings the rail is force-collapsed and
   // now carries the four extra icons. On a short (600px) window nothing must be
@@ -191,10 +283,32 @@ try {
     return { ok: true as const, count: btns.length, maxBottom: Math.round(maxBottom), viewportH: window.innerHeight }
   })
   allPass = check("collapsed rail @600px: no icon clipped below fold", rail.ok && rail.maxBottom <= rail.viewportH, rail.ok ? `maxBottom=${rail.maxBottom} <= vh=${rail.viewportH}, icons=${rail.count}` : "no aside") && allPass
+
+  const preview = process.env.E2E_SIDEBAR_PREVIEW
+  if (preview && allPass) {
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => {
+        const key = "ultrawork-config"
+        const config = JSON.parse(localStorage.getItem(key) ?? "{}")
+        localStorage.setItem(key, JSON.stringify({ ...config, language: "zh-Hans", theme }))
+      }, theme)
+      await page.goto(origin, { waitUntil: "domcontentloaded" })
+      await aside.getByRole("button", { name: "新建任务" }).waitFor()
+      await aside.getByText(titles[0], { exact: true }).waitFor()
+      await page.waitForFunction((theme) => document.documentElement.classList.contains(theme), theme)
+      await page.mouse.move(400, 20)
+      const bounds = await aside.boundingBox()
+      if (!bounds) throw new Error("sidebar screenshot bounds are missing")
+      await page.screenshot({ path: `${preview}-${theme}.png`, animations: "disabled", clip: { ...bounds, height: Math.min(350, bounds.height) } })
+    }
+  }
 } catch (e) {
   allPass = false
   results.push(`✗ FAIL  harness error  [${(e as Error).message}]`)
 } finally {
+  auxiliary.stop()
+  viteReservation.stop()
+  opencodeReservation.stop()
   if (browser) await browser.close()
   for (const p of procs) try { p.kill() } catch {}
   try { rmSync(tmp, { recursive: true, force: true }) } catch {}

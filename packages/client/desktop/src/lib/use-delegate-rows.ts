@@ -1,115 +1,113 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
-import { isACPAgentId } from "@agent/connector"
-import type { PermissionRequest } from "@agent/api-client"
-import { useApi } from "@/lib/use-api"
-import { replyAcpPermission, subscribeDelegateEvents, type DelegateRecord } from "@/lib/orchestration-client"
+import type { PermissionRequest, QuestionRequest } from "@agent/api-client"
+import {
+  replyDelegateInteraction,
+  subscribeDelegateEvents,
+  type DelegateInteraction,
+  type DelegateInteractionReply,
+  type DelegateRecord,
+} from "@/lib/orchestration-client"
 
-export interface PendingDelegatePermission {
-  delegateId: string
-  sessionId: string
-  request: PermissionRequest
-}
+type PendingDelegatePermission = Extract<DelegateInteraction, { kind: "permission" }>
+type PendingDelegateQuestion = Extract<DelegateInteraction, { kind: "question" }>
+type InteractionResponse = { kind: "permission"; reply: "once" | "always" | "reject" }
+  | { kind: "question"; answers?: string[][] }
 
 export interface DelegateRows {
-  /** Delegates of THIS session that are currently running. */
   active: DelegateRecord[]
-  /** Relayed child permission requests awaiting an answer. */
   permissions: PendingDelegatePermission[]
+  questions: PendingDelegateQuestion[]
   reply: (pending: PendingDelegatePermission, choice: "once" | "always" | "reject") => Promise<void>
+  replyQuestion: (pending: PendingDelegateQuestion, answers?: string[][]) => Promise<void>
 }
 
-/**
- * Delegate activity + relayed child permissions, held at SESSION level (ADR-048).
- *
- * This state used to live inside DelegateDock. That was fine while the dock had a
- * single, permanent home — but the maximized preview re-parents it (chat column ⇄
- * bottom bar), and React treats a move between branches as unmount + remount. The
- * remount silently dropped every pending permission, because the delegate SSE
- * replays only a `delegate.snapshot` of the delegates themselves — **pending
- * permission requests are never re-sent**. A child agent that had asked for
- * permission would then block until its sidecar timed out, with nothing on screen
- * and nothing to click.
- *
- * Subscribing here, above the layout, means the dock can be moved (or unmounted
- * entirely) without losing what the child is waiting on.
- */
+/** Session-level state stays mounted when the preview moves the dock (ADR-048). */
 export function useDelegateRows(sessionId: string | undefined, workspacePath: string | null): DelegateRows {
-  const api = useApi()
-  const [delegates, setDelegates] = useState<Map<string, DelegateRecord>>(new Map())
-  const [permissions, setPermissions] = useState<PendingDelegatePermission[]>([])
+  const [delegates, setDelegates] = useState<Map<string, DelegateRecord>>(() => new Map())
+  const [interactions, setInteractions] = useState<DelegateInteraction[]>([])
 
-  useEffect(() => {
-    return subscribeDelegateEvents((event) => {
-      if (event.type === "delegate.snapshot") {
-        setDelegates(new Map(event.properties.delegates.map((d) => [d.id, d])))
-      } else if (event.type === "delegate.updated") {
-        const record = event.properties.delegate
-        setDelegates((prev) => new Map(prev).set(record.id, record))
-        if (record.status !== "running") {
-          // A settled delegate's permissions are moot (sidecar auto-cancels).
-          setPermissions((prev) => prev.filter((p) => p.delegateId !== record.id))
-        }
-      } else if (event.type === "delegate.permission") {
-        const inner = event.properties.event as { type: string; properties: unknown }
-        if (inner.type === "permission.asked") {
-          const request = inner.properties as PermissionRequest
-          setPermissions((prev) => {
-            if (prev.some((p) => p.request.id === request.id)) return prev
-            return [
-              ...prev,
-              { delegateId: event.properties.delegateId, sessionId: event.properties.sessionId, request },
-            ]
-          })
-        } else if (inner.type === "permission.replied") {
-          const props = inner.properties as { requestID?: string; id?: string }
-          const replied = props.requestID ?? props.id
-          setPermissions((prev) => prev.filter((p) => p.request.id !== replied))
-        }
+  useEffect(() => subscribeDelegateEvents((event) => {
+    if (event.type === "delegate.snapshot") {
+      setDelegates(new Map(event.properties.delegates.map((record) => [record.id, record])))
+      setInteractions(event.properties.interactions ?? [])
+    } else if (event.type === "delegate.updated") {
+      const record = event.properties.delegate
+      setDelegates((previous) => new Map(previous).set(record.id, record))
+      if (record.status !== "running") {
+        setInteractions((previous) => previous.filter((pending) => pending.delegateId !== record.id))
       }
-    })
-  }, [])
+    } else {
+      const { delegateId, sessionId: childSessionId, event: inner } = event.properties
+      const request = inner.properties
+      const kind = event.type === "delegate.permission" ? "permission" : "question"
+      const key = { delegateId, sessionId: childSessionId, kind } as const
+      if (event.type === "delegate.permission" && inner.type === "permission.asked") {
+        const pending = { ...key, kind: "permission", request: request as PermissionRequest } as const
+        setInteractions((previous) => rememberInteraction(previous, pending))
+      } else if (event.type === "delegate.question" && inner.type === "question.asked") {
+        const pending = { ...key, kind: "question", request: request as QuestionRequest } as const
+        setInteractions((previous) => rememberInteraction(previous, pending))
+      } else if (inner.type === "permission.replied" || inner.type === "question.replied" || inner.type === "question.rejected") {
+        const { requestID, id } = request as { requestID?: string; id?: string }
+        setInteractions((previous) => previous.filter((pending) => !matchesInteraction(pending, key, requestID ?? id)))
+      }
+    }
+  }), [])
 
-  // A delegate belongs to THIS session when its owner (leader) session matches —
-  // scopes the dock per-session so two teams in one workspace never cross-show
-  // (discussions/022). Delegates without an ownerSessionId (a future backend that
-  // can't supply it) fall back to the original workspace scope.
   const belongs = useCallback(
-    (d: DelegateRecord) =>
-      d.ownerSessionId ? d.ownerSessionId === sessionId : !workspacePath || d.workspace === workspacePath,
+    (record: DelegateRecord) =>
+      record.ownerSessionId ? record.ownerSessionId === sessionId : !workspacePath || record.workspace === workspacePath,
     [sessionId, workspacePath],
   )
-
   const active = useMemo(
-    () => [...delegates.values()].filter((d) => d.status === "running" && belongs(d)),
+    () => [...delegates.values()].filter((record) => record.status === "running" && belongs(record)),
     [delegates, belongs],
   )
 
-  const visiblePermissions = useMemo(
-    () =>
-      permissions.filter((p) => {
-        const record = delegates.get(p.delegateId)
-        return record ? belongs(record) : false
-      }),
-    [permissions, delegates, belongs],
-  )
+  const ownedChild = useCallback((pending: DelegateInteraction) => {
+    const record = delegates.get(pending.delegateId)
+    return record?.status === "running" && record.sessionId === pending.sessionId && belongs(record)
+      && (record.ownerSessionId || workspacePath) ? record : undefined
+  }, [delegates, belongs, workspacePath])
+  const visible = useMemo(() => interactions.filter(ownedChild), [interactions, ownedChild])
 
-  const reply = useCallback(
-    async (pending: PendingDelegatePermission, choice: "once" | "always" | "reject") => {
-      const record = delegates.get(pending.delegateId)
-      try {
-        if (record && isACPAgentId(record.agentId)) {
-          await replyAcpPermission(pending.sessionId, pending.request.id, choice)
-        } else {
-          await api.replyPermission(pending.request.id, choice)
-        }
-        setPermissions((prev) => prev.filter((p) => p.request.id !== pending.request.id))
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err))
-      }
-    },
-    [delegates, api],
-  )
+  const respond = async (pending: DelegateInteraction, response: InteractionResponse) => {
+    const record = ownedChild(pending)
+    if (!record) return
+    const reply: DelegateInteractionReply = {
+      ...response,
+      ownerSessionId: record.ownerSessionId,
+      sessionId: pending.sessionId,
+      requestId: pending.request.id,
+      workspace: record.workspace,
+    }
+    try {
+      await replyDelegateInteraction(record.id, reply)
+      setInteractions((previous) => previous.filter((row) => !matchesInteraction(row, pending, pending.request.id)))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
 
-  return { active, permissions: visiblePermissions, reply }
+  return {
+    active,
+    permissions: visible.filter((pending): pending is PendingDelegatePermission => pending.kind === "permission"),
+    questions: visible.filter((pending): pending is PendingDelegateQuestion => pending.kind === "question"),
+    reply: (pending, choice) => respond(pending, { kind: "permission", reply: choice }),
+    replyQuestion: (pending, answers) => respond(pending, { kind: "question", answers }),
+  }
+}
+
+function matchesInteraction(
+  row: DelegateInteraction,
+  key: Pick<DelegateInteraction, "delegateId" | "sessionId" | "kind">,
+  requestId: string | undefined,
+): boolean {
+  return row.delegateId === key.delegateId && row.sessionId === key.sessionId
+    && row.kind === key.kind && row.request.id === requestId
+}
+
+function rememberInteraction(previous: DelegateInteraction[], pending: DelegateInteraction): DelegateInteraction[] {
+  return previous.some((row) => matchesInteraction(row, pending, pending.request.id)) ? previous : [...previous, pending]
 }

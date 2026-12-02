@@ -218,7 +218,7 @@ Team **不是并列的第二套 runtime**，而是「普通会话 + Leader 身�
 | prompt 选项含后端专有字段 | `tools` / `system` = opencode-only；`attachments` 需 `capabilities.image` | `types.ts` 的 `PromptOptions` |
 | backend-specific 面直接漏出 | `OpenCodeBackend.api` 暴露 ApiClient（provider/model/mcp/file 未进统一接口） | `backends/opencode.ts` → `desktop/src/lib/use-api.ts` |
 | **Gateway 未接入 Connector** | 只 `new OpenCodeBackend(...)`，无 Connector / 无绑定派发 ⇒ IM 渠道会话不能用 ACP agent、不能开 Team | `channel/gateway/src/bridge.ts` |
-| delegate 只中继 permission | `DelegateEvent` 无 question 类型 ⇒ 委派跑会提问的技能会阻塞到超时 | `core/orchestrator/src/delegate.ts`（gotchas §10） |
+| Team 子会话交互 | 委派流首帧恢复仍待答的权限和 OpenCode 追问。答复核对领队、委派、子会话和请求，由原引擎处理 | `core/orchestrator/src/delegate.ts`（gotchas §9） |
 
 ## Integration Strategy
 

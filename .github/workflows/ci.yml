@@ -110,6 +110,22 @@ jobs:
         run: bun run --bun vitest run src/__tests__/delegate.test.ts
       - name: Typecheck free model diagnostics
         run: bun run --bun tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --types bun --skipLibCheck scripts/verify-free-zen.ts scripts/verify-free-zen-errors.ts scripts/verify-free-zen-native-macos.ts packages/client/desktop/e2e/free-model-reliability.e2e.ts
+      - name: Scheduled task service contracts (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          bun test
+          packages/agent/acp-client/src/__tests__/schedule-time.test.ts
+          packages/agent/acp-client/src/__tests__/schedule-store.test.ts
+          packages/agent/acp-client/src/__tests__/schedule-service.test.ts
+          packages/agent/acp-client/src/__tests__/scheduled-custom-recovery.test.ts
+      - name: Scheduled task desktop contracts (Windows)
+        if: runner.os == 'Windows'
+        working-directory: packages/client/desktop
+        run: >-
+          bun run --bun vitest run
+          src/__tests__/components/schedule-editor.test.tsx
+          src/__tests__/pages/scheduling-route.test.tsx
+          src/__tests__/lib/scheduled-notifications.test.tsx
       # Unit tests run on macOS + Linux. Skipped on Windows: several timer-heavy
       # sidecar suites (ACP idle-guard / keepalive watchdogs) leave open handles
       # that make bun/vitest hang on process exit on Windows — a test-harness

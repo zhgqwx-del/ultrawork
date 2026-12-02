@@ -7,6 +7,7 @@ import type { ReactNode } from "react"
 interface TopBarProps {
   title?: string
   onClose?: () => void
+  closeLabel?: string
   /** Show a back button on the left (e.g. on Settings, so you can dismiss
    *  without reaching for the top-right close button). */
   onBack?: () => void
@@ -18,7 +19,7 @@ interface TopBarProps {
   className?: string
 }
 
-export function TopBar({ title, onClose, onBack, showBackForward, hideSidebarToggle, children, className }: TopBarProps) {
+export function TopBar({ title, onClose, closeLabel, onBack, showBackForward, hideSidebarToggle, children, className }: TopBarProps) {
   const { toggleLeft } = useSidebar()
 
   return (
@@ -84,8 +85,10 @@ export function TopBar({ title, onClose, onBack, showBackForward, hideSidebarTog
         {children}
         {onClose && (
           <button
+            type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={closeLabel ?? "Close"}
+            title={closeLabel}
             className="flex size-8 items-center justify-center rounded-lg text-[var(--color-fg-muted)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-fg)]"
           >
             <X className="size-4" />

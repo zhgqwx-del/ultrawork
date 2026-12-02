@@ -10,6 +10,8 @@ import { acpBaseUrl } from "@/lib/sidecar-ports"
 import { sidecarAuthHeaders } from "@/lib/sidecar-auth"
 import type {
   DelegateEvent,
+  DelegateInteraction,
+  DelegateInteractionReply,
   DelegateRecord,
   OrchestrationRun,
   OrchestratorEvent,
@@ -17,7 +19,7 @@ import type {
   RecipeStep,
 } from "@agent/orchestrator"
 
-export type { DelegateEvent, DelegateRecord }
+export type { DelegateEvent, DelegateInteraction, DelegateInteractionReply, DelegateRecord }
 
 async function expectOk<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -102,6 +104,15 @@ export async function listDelegates(): Promise<DelegateRecord[]> {
 /** Global delegate SSE. First frame is a delegate.snapshot — no initial fetch needed. */
 export function subscribeDelegateEvents(handler: (event: DelegateEvent) => void): () => void {
   return subscribeOrchestrationEvents(`${acpBaseUrl()}/orchestration/delegates/events`, handler)
+}
+
+export async function replyDelegateInteraction(delegateId: string, reply: DelegateInteractionReply): Promise<void> {
+  const res = await fetch(`${acpBaseUrl()}/orchestration/delegates/${encodeURIComponent(delegateId)}/interaction`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...sidecarAuthHeaders() },
+    body: JSON.stringify(reply),
+  })
+  await expectOk<{ ok: boolean }>(res)
 }
 
 /**

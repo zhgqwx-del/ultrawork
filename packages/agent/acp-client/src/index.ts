@@ -1,4 +1,4 @@
-import { initializeManagedBrandContext, sidecarPort } from "@agent/brand/node"
+import { initializeManagedBrandContext, readNativeControl, sidecarPort } from "@agent/brand/node"
 
 // ACP Client Sidecar entry point (:4099).
 //
@@ -7,14 +7,15 @@ import { initializeManagedBrandContext, sidecarPort } from "@agent/brand/node"
 // MCP protocol — starting Bun.serve or logging to stdout there would corrupt
 // the stream (knowledge-sidecar mcp-stdio precedent).
 
-async function startServer(): Promise<void> {
+async function startServer(scheduleControl?: string, deliveryControl?: string): Promise<void> {
   const { createServer } = await import("./acp-server.js")
   const { ACPManager } = await import("./acp-manager.js")
   const { loadAgentConfigs, agentsConfigPath } = await import("./agents-config.js")
   const { createOrchestrator } = await import("./orchestration.js")
   const { orchestrationRoutes } = await import("./orchestration-routes.js")
-  const { teamRoutes } = await import("./team-routes.js")
+  const { createTeamSessions, teamRoutes } = await import("./team-routes.js")
   const { teamMembersForWorkspace } = await import("./team-store.js")
+  const { createSchedulingRoutes } = await import("./scheduling/schedule-routes.js")
 
   const ACP_PORT = sidecarPort("ACP_CLIENT_PORT", 4099)
 
@@ -31,13 +32,33 @@ async function startServer(): Promise<void> {
   const configs = loadAgentConfigs()
   const manager = new ACPManager(configs)
   const app = createServer(manager, auth)
-
-  // Orchestration layer (ADR-031): hosted here so runs survive WebView reloads.
-  // Interrupted runs are marked, never auto-resumed.
-  const { orchestrator, delegates, connectorFor } = createOrchestrator(manager)
+  // Share the registry, session admission and delegates with regular Team chat.
+  const orchestration = createOrchestrator(manager)
+  const { orchestrator, delegates, connectorFor } = orchestration
   orchestrator.loadPersisted()
+  const teamDeps = { connectorFor, manager }
+  const teams = createTeamSessions(teamDeps)
+  let scheduler: import("./scheduling/schedule-service.js").ScheduleService | undefined
+  let scheduledBackends: ReturnType<typeof import("./scheduling/chat-backends.js").createScheduledChatBackends> | undefined
+  if (scheduleControl) {
+    try {
+      const { openManagedScheduleService } = await import("./scheduling/schedule-service.js")
+      const { createScheduledChatBackends } = await import("./scheduling/chat-backends.js")
+      scheduledBackends = createScheduledChatBackends({ manager, orchestration, teams })
+      scheduler = openManagedScheduleService(deliveryControl, scheduledBackends)
+      scheduler.start()
+    } catch {
+      void scheduler?.close().catch(() => {})
+      scheduler = undefined
+      scheduledBackends?.dispose()
+      scheduledBackends = undefined
+      console.warn("[acp] Scheduling is unavailable")
+    }
+  }
+  app.route("/", createSchedulingRoutes(scheduler, scheduleControl))
+
   // Team-session registry + leader creation (017 Team 页 / 018 leader = root).
-  app.route("/", teamRoutes({ connectorFor, manager }))
+  app.route("/", teamRoutes(teamDeps, teams))
   app.route(
     "/",
     orchestrationRoutes(orchestrator, delegates, {
@@ -71,20 +92,29 @@ async function startServer(): Promise<void> {
   console.log(`[acp] sidecar listening on http://127.0.0.1:${server.port}`)
   console.log(`[acp] agents config: ${agentsConfigPath()} (${configs.map((c) => c.id).join(", ") || "none"})`)
 
+  let shuttingDown = false
   function shutdown() {
-    void manager.shutdown().finally(() => process.exit(0))
+    if (shuttingDown) return
+    shuttingDown = true
+    void Promise.allSettled([scheduler?.close(), manager.shutdown()]).finally(() => {
+      scheduledBackends?.dispose()
+      process.exit(0)
+    })
   }
   process.on("SIGINT", shutdown)
   process.on("SIGTERM", shutdown)
 }
 
 async function main(): Promise<void> {
-  initializeManagedBrandContext()
+  const context = initializeManagedBrandContext()
   if (process.argv[2] === "delegate-mcp") {
     const { runDelegateMcp } = await import("./delegate-mcp.js")
     await runDelegateMcp()
   } else {
-    await startServer()
+    const managedPipe = context && process.env.ULTRAWORK_SCHEDULER_CONTROL === "stdin-v1"
+    delete process.env.ULTRAWORK_SCHEDULER_CONTROL
+    const control = managedPipe ? await readNativeControl(Bun.stdin.stream()) : undefined
+    await startServer(control?.schedulerControlToken, control?.deliveryControlToken)
   }
 }
 

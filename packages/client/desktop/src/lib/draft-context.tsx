@@ -67,6 +67,8 @@ export interface DraftDispatch {
   patchDraft: (key: string, patch: Partial<DraftBucket>) => void
   /** Wipe a bucket back to empty — use after a draft has actually been SENT. */
   clearDraft: (key: string) => void
+  /** Clear text consumed by a saved schedule without disturbing a newer draft. */
+  clearDraftTextIfMatching: (key: string, expected: string) => void
   /** Forget a bucket entirely — use when its session is deleted. */
   dropDraft: (key: string) => void
 }
@@ -98,6 +100,14 @@ export function DraftProvider({ children }: { children: ReactNode }) {
     setBuckets((prev) => (prev[key] ? { ...prev, [key]: EMPTY_BUCKET } : prev))
   }, [])
 
+  const clearDraftTextIfMatching = useCallback((key: string, expected: string) => {
+    setBuckets((prev) => {
+      const draft = prev[key]
+      if (!draft || draft.text !== expected || !expected) return prev
+      return { ...prev, [key]: { ...draft, text: "" } }
+    })
+  }, [])
+
   const dropDraft = useCallback((key: string) => {
     order.current = order.current.filter((k) => k !== key)
     setBuckets((prev) => {
@@ -111,8 +121,8 @@ export function DraftProvider({ children }: { children: ReactNode }) {
   // Frozen for the lifetime of the app — this is what keeps the sidebar out of the
   // keystroke re-render path.
   const dispatch = useMemo(
-    () => ({ patchDraft, clearDraft, dropDraft }),
-    [patchDraft, clearDraft, dropDraft],
+    () => ({ patchDraft, clearDraft, clearDraftTextIfMatching, dropDraft }),
+    [patchDraft, clearDraft, clearDraftTextIfMatching, dropDraft],
   )
 
   return (

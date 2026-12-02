@@ -151,15 +151,19 @@ export class Orchestrator {
     await this.semaphore.acquire()
     try {
       if (abort.signal.aborted) return { status: "cancelled", sessionId }
-      await this.queue.enqueue(sessionId, () =>
-        runTurn(connector, sessionId, opts.task, {
-          timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
+      await this.queue.enqueue(sessionId, async () => {
+        const timeoutMs = opts.timeoutMs ?? this.defaultTimeoutMs
+        const deadlineAt = Date.now() + timeoutMs
+        const ownedTurn = await opts.beforePrompt?.(sessionId, deadlineAt)
+        return runTurn(connector, sessionId, opts.task, {
+          timeoutMs: ownedTurn ? Math.max(0, deadlineAt - Date.now()) : timeoutMs,
+          ownedTurn,
           signal: abort.signal,
           model: opts.model,
           directory: opts.workspace,
           tools: childToolsFor(opts.agentId),
-        }),
-      )
+        })
+      })
       return { status: "completed", sessionId }
     } catch (err) {
       if (err instanceof TurnTimeoutError) return { status: "timeout", sessionId, error: err.message }

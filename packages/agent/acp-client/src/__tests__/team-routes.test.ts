@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Connector } from "@agent/connector"
-import { teamRoutes, type TeamACPManager } from "../team-routes.js"
+import { createTeamSessions, teamRoutes, type TeamACPManager } from "../team-routes.js"
 import { loadTeamSessions, teamMembersForWorkspace } from "../team-store.js"
 
 let tmpDir: string
@@ -57,6 +57,20 @@ function makeDeps(behavior?: {
 }
 
 describe("POST /orchestration/team/sessions", () => {
+  it("AC-SCHED-009: scheduled creation is visible to the ordinary Team API and reserves the exact ACP turn", async () => {
+    const { deps, calls } = makeDeps()
+    const teams = createTeamSessions(deps)
+    const app = teamRoutes(deps, teams)
+    const entry = await teams.create({
+      workspace: "/ws", leaderAgentId: "acp:claude", members: ["opencode:default"], systemPrompt: "LEADER RULES",
+    }, { scheduledMessageId: "acp_usr_scheduled" })
+    const list = await (await app.request("/orchestration/team/sessions?workspace=/ws")).json()
+    expect(list.sessions).toEqual([entry])
+    expect(calls.acpCreated[0]?.opts).toEqual({
+      orchestrate: true, systemPrompt: "LEADER RULES", scheduledMessageId: "acp_usr_scheduled",
+    })
+    expect(teamMembersForWorkspace("/ws")).toEqual(new Set(["opencode:default"]))
+  })
   it("creates the opencode leader as a ROOT session (018 A-4) and persists the entry", async () => {
     const { deps, calls } = makeDeps()
     const app = teamRoutes(deps)

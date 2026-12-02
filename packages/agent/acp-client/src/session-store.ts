@@ -4,7 +4,8 @@
 // never depends on the agent being alive or supporting session/load — load
 // only restores the agent's own context lazily at the next prompt.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { brandPaths, brandPathOverride } from "@agent/brand/node"
 import type { PersistedACPSession, UwSSEEvent, UwStoredMessage } from "./types.js"
@@ -41,7 +42,14 @@ export function loadAllSessions(): PersistedACPSession[] {
 
 export function saveSession(entry: PersistedACPSession): void {
   mkdirSync(dataDir(), { recursive: true })
-  writeFileSync(sessionPath(entry.sessionId), JSON.stringify(entry) + "\n")
+  const path = sessionPath(entry.sessionId)
+  const temporary = `${path}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temporary, JSON.stringify(entry) + "\n", { mode: 0o600 })
+    renameSync(temporary, path)
+  } finally {
+    rmSync(temporary, { force: true })
+  }
 }
 
 export function deleteSessionFile(sessionId: string): void {

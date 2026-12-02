@@ -198,25 +198,23 @@ export function Notifications() {
     ),
   )
 
-  // Delegate (sub-agent) permission requests arrive on the orchestration stream, not SSE.
-  // The request's sessionID is the CHILD's, which the user cannot navigate to — so it is
-  // announced against the owner session, exactly like the delegate dock does.
+  // Notify for live child interactions against the owner shown in the delegate dock.
   useEffect(() => {
     const owners = new Map<string, string>() // delegateId → ownerSessionId
     return subscribeDelegateEvents((event) => {
       if (event.type === "delegate.snapshot") {
+        owners.clear()
         for (const d of event.properties.delegates) {
-          if (d.ownerSessionId) owners.set(d.id, d.ownerSessionId)
+          if (d.status === "running" && d.ownerSessionId) owners.set(d.id, d.ownerSessionId)
         }
       } else if (event.type === "delegate.updated") {
         const d = event.properties.delegate
-        if (d.ownerSessionId) owners.set(d.id, d.ownerSessionId)
-      } else if (event.type === "delegate.permission") {
-        const inner = event.properties.event as { type: string }
-        if (inner.type !== "permission.asked") return
-        const owner = owners.get(event.properties.delegateId as string)
-        // No owner known ⇒ no session to send the user to. Stay quiet rather than raise an
-        // alert that leads nowhere.
+        if (d.status === "running" && d.ownerSessionId) owners.set(d.id, d.ownerSessionId)
+        else owners.delete(d.id)
+      } else {
+        const inner = event.properties.event
+        if (inner.type !== "permission.asked" && inner.type !== "question.asked") return
+        const owner = owners.get(event.properties.delegateId)
         if (!owner) return
         fire("attention", owner, isLocallyPrompted(owner))
       }

@@ -1,0 +1,592 @@
+diff --git a/packages/opencode/src/permission/index.ts b/packages/opencode/src/permission/index.ts
+index b2cc0f9bbc..4a979ce63a 100644
+--- a/packages/opencode/src/permission/index.ts
++++ b/packages/opencode/src/permission/index.ts
+@@ -6,6 +6,7 @@ import { makeRuntime } from "@/effect/run-service"
+ import { ProjectID } from "@/project/schema"
+ import { Instance } from "@/project/instance"
+ import { MessageID, SessionID } from "@/session/schema"
++import { scheduledTurns, type ScheduledInteraction } from "@/session/scheduled-turn"
+ import { PermissionTable } from "@/session/session.sql"
+ import { Database, eq } from "@/storage/db"
+ import { Log } from "@/util/log"
+@@ -110,19 +111,21 @@ export namespace Permission {
+
+   export const ReplyInput = z.object({
+     requestID: PermissionID.zod,
++    sessionID: SessionID.zod.optional(),
+     reply: Reply,
+     message: z.string().optional(),
+   })
+
+   export interface Interface {
+     readonly ask: (input: z.infer<typeof AskInput>) => Effect.Effect<void, Error>
+-    readonly reply: (input: z.infer<typeof ReplyInput>) => Effect.Effect<void>
++    readonly reply: (input: z.infer<typeof ReplyInput>) => Effect.Effect<"expired" | "mismatch" | void>
+     readonly list: () => Effect.Effect<Request[]>
+   }
+
+   interface PendingEntry {
+     info: Request
+     deferred: Deferred.Deferred<void, RejectedError | CorrectedError>
++    interaction?: ScheduledInteraction
+   }
+
+   interface State {
+@@ -191,71 +194,59 @@ export namespace Permission {
+         log.info("asking", { id, permission: info.permission, patterns: info.patterns })
+
+         const deferred = yield* Deferred.make<void, RejectedError | CorrectedError>()
+-        pending.set(id, { info, deferred })
+-        yield* bus.publish(Event.Asked, info)
+-        return yield* Effect.ensuring(
+-          Deferred.await(deferred),
+-          Effect.sync(() => {
+-            pending.delete(id)
+-          }),
+-        )
++        const interaction = scheduledTurns.ask(info.sessionID, id)
++        if (interaction && scheduledTurns.wasExpired(id)) return yield* new RejectedError()
++        return yield* Effect.gen(function* () {
++          pending.set(id, { info, deferred, interaction })
++          yield* bus.publish(Event.Asked, info)
++          return yield* Deferred.await(deferred)
++        }).pipe(Effect.ensuring(Effect.sync(() => {
++          pending.delete(id)
++          interaction?.finished()
++        })))
+       })
+
+       const reply = Effect.fn("Permission.reply")(function* (input: z.infer<typeof ReplyInput>) {
+         const { approved, pending } = yield* InstanceState.get(state)
+         const existing = pending.get(input.requestID)
+-        if (!existing) return
++        if (!existing) return scheduledTurns.wasExpired(input.requestID) ? "expired" as const : undefined
++        if (input.sessionID && input.sessionID !== existing.info.sessionID) return "mismatch" as const
++        if (existing.interaction?.answer() === false) return "expired" as const
+
+         pending.delete(input.requestID)
+-        yield* bus.publish(Event.Replied, {
+-          sessionID: existing.info.sessionID,
+-          requestID: existing.info.id,
+-          reply: input.reply,
+-        })
+-
+-        if (input.reply === "reject") {
+-          yield* Deferred.fail(
+-            existing.deferred,
+-            input.message ? new CorrectedError({ feedback: input.message }) : new RejectedError(),
+-          )
+-
+-          for (const [id, item] of pending.entries()) {
++        const affected = [existing]
++        if (input.reply === "always") {
++          for (const pattern of existing.info.always) {
++            approved.push({ permission: existing.info.permission, pattern, action: "allow" })
++          }
++        }
++        if (input.reply !== "once") {
++          // Validate and remove all affected requests before yielding. A reply
++          // that crosses the deadline cannot modify a still-pending sibling.
++          for (const [id, item] of pending) {
+             if (item.info.sessionID !== existing.info.sessionID) continue
++            if (input.reply === "always" && !item.info.patterns.every(
++              (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
++            )) continue
++            if (item.interaction?.answer() === false) continue
+             pending.delete(id)
+-            yield* bus.publish(Event.Replied, {
+-              sessionID: item.info.sessionID,
+-              requestID: item.info.id,
+-              reply: "reject",
+-            })
+-            yield* Deferred.fail(item.deferred, new RejectedError())
++            affected.push(item)
+           }
+-          return
+         }
+-
+-        yield* Deferred.succeed(existing.deferred, undefined)
+-        if (input.reply === "once") return
+-
+-        for (const pattern of existing.info.always) {
+-          approved.push({
+-            permission: existing.info.permission,
+-            pattern,
+-            action: "allow",
+-          })
+-        }
+-
+-        for (const [id, item] of pending.entries()) {
+-          if (item.info.sessionID !== existing.info.sessionID) continue
+-          const ok = item.info.patterns.every(
+-            (pattern) => evaluate(item.info.permission, pattern, approved).action === "allow",
+-          )
+-          if (!ok) continue
+-          pending.delete(id)
++        for (const item of affected) {
+           yield* bus.publish(Event.Replied, {
+             sessionID: item.info.sessionID,
+             requestID: item.info.id,
+-            reply: "always",
++            reply: input.reply,
+           })
+-          yield* Deferred.succeed(item.deferred, undefined)
++          if (input.reply === "reject") {
++            const error = item === existing && input.message
++              ? new CorrectedError({ feedback: input.message })
++              : new RejectedError()
++            yield* Deferred.fail(item.deferred, error)
++          } else {
++            yield* Deferred.succeed(item.deferred, undefined)
++          }
+         }
+       })
+
+diff --git a/packages/opencode/src/server/routes/permission.ts b/packages/opencode/src/server/routes/permission.ts
+index aae9a9c3a6..8a8d5a4587 100644
+--- a/packages/opencode/src/server/routes/permission.ts
++++ b/packages/opencode/src/server/routes/permission.ts
+@@ -23,6 +23,7 @@ export const PermissionRoutes = lazy(() =>
+               },
+             },
+           },
++          409: { description: "Scheduled permission request expired" },
+           ...errors(400, 404),
+         },
+       }),
+@@ -36,11 +37,12 @@ export const PermissionRoutes = lazy(() =>
+       async (c) => {
+         const params = c.req.valid("param")
+         const json = c.req.valid("json")
+-        await Permission.reply({
++        const result = await Permission.reply({
+           requestID: params.requestID,
+           reply: json.reply,
+           message: json.message,
+         })
++        if (result === "expired") return c.json({ error: "scheduled_interaction_expired" } as const, 409)
+         return c.json(true)
+       },
+     )
+diff --git a/packages/opencode/src/server/routes/question.ts b/packages/opencode/src/server/routes/question.ts
+index 3fff895fa6..b726f0a7a4 100644
+--- a/packages/opencode/src/server/routes/question.ts
++++ b/packages/opencode/src/server/routes/question.ts
+@@ -38,6 +38,7 @@ export const QuestionRoutes = lazy(() =>
+         description: "Provide answers to a question request from the AI assistant.",
+         operationId: "question.reply",
+         responses: {
++          409: { description: "Scheduled question expired" },
+           200: {
+             description: "Question answered successfully",
+             content: {
+@@ -59,10 +60,11 @@ export const QuestionRoutes = lazy(() =>
+       async (c) => {
+         const params = c.req.valid("param")
+         const json = c.req.valid("json")
+-        await Question.reply({
++        const result = await Question.reply({
+           requestID: params.requestID,
+           answers: json.answers,
+         })
++        if (result === "expired") return c.json({ error: "scheduled_interaction_expired" } as const, 409)
+         return c.json(true)
+       },
+     )
+@@ -73,6 +75,7 @@ export const QuestionRoutes = lazy(() =>
+         description: "Reject a question request from the AI assistant.",
+         operationId: "question.reject",
+         responses: {
++          409: { description: "Scheduled question expired" },
+           200: {
+             description: "Question rejected successfully",
+             content: {
+@@ -92,7 +95,8 @@ export const QuestionRoutes = lazy(() =>
+       ),
+       async (c) => {
+         const params = c.req.valid("param")
+-        await Question.reject(params.requestID)
++        const result = await Question.reject(params.requestID)
++        if (result === "expired") return c.json({ error: "scheduled_interaction_expired" } as const, 409)
+         return c.json(true)
+       },
+     ),
+diff --git a/packages/opencode/src/tool/task.ts b/packages/opencode/src/tool/task.ts
+index af130a70d9..cf66162e60 100644
+--- a/packages/opencode/src/tool/task.ts
++++ b/packages/opencode/src/tool/task.ts
+@@ -7,6 +7,7 @@ import { MessageV2 } from "../session/message-v2"
+ import { Identifier } from "../id/id"
+ import { Agent } from "../agent/agent"
+ import { SessionPrompt } from "../session/prompt"
++import { scheduledTurns } from "../session/scheduled-turn"
+ import { iife } from "@/util/iife"
+ import { defer } from "@/util/defer"
+ import { Config } from "../config/config"
+@@ -45,6 +46,7 @@ export const TaskTool = Tool.define("task", async (ctx) => {
+     description,
+     parameters,
+     async execute(params: z.infer<typeof parameters>, ctx) {
++      const scheduledParent = scheduledTurns.member(ctx.sessionID)
+       const config = await Config.get()
+
+       // Skip permission check when user explicitly invoked via @ or command subtask
+@@ -69,7 +71,7 @@ export const TaskTool = Tool.define("task", async (ctx) => {
+       const session = await iife(async () => {
+         if (params.task_id) {
+           const found = await Session.get(SessionID.make(params.task_id)).catch(() => {})
+-          if (found) return found
++          if (found && (!scheduledParent || found.parentID === ctx.sessionID)) return found
+         }
+
+         return await Session.create({
+@@ -121,13 +123,14 @@ export const TaskTool = Tool.define("task", async (ctx) => {
+       const messageID = MessageID.ascending()
+
+       function cancel() {
+-        SessionPrompt.cancel(session.id)
++        if (scheduledParent) void SessionPrompt.cancelTurn(session.id, messageID).catch(() => {})
++        else void SessionPrompt.cancel(session.id).catch(() => {})
+       }
+       ctx.abort.addEventListener("abort", cancel)
+       using _ = defer(() => ctx.abort.removeEventListener("abort", cancel))
+       const promptParts = await SessionPrompt.resolvePromptParts(params.prompt)
+
+-      const result = await SessionPrompt.prompt({
++      const input: SessionPrompt.ScheduledPromptInput = {
+         messageID,
+         sessionID: session.id,
+         model: {
+@@ -141,7 +144,10 @@ export const TaskTool = Tool.define("task", async (ctx) => {
+           ...Object.fromEntries((config.experimental?.primary_tools ?? []).map((t) => [t, false])),
+         },
+         parts: promptParts,
+-      })
++      }
++      const result = scheduledParent
++        ? await SessionPrompt.linkedPrompt(input, scheduledParent, ctx.abort)
++        : await SessionPrompt.prompt(input)
+
+       const text = result.parts.findLast((x) => x.type === "text")?.text ?? ""
+
+diff --git a/packages/opencode/src/session/scheduled-turn.ts b/packages/opencode/src/session/scheduled-turn.ts
+new file mode 100644
+index 0000000000..c527c4ee03
+--- /dev/null
++++ b/packages/opencode/src/session/scheduled-turn.ts
+@@ -0,0 +1,215 @@
++import type { MessageID, SessionID } from "./schema"
++import type { PermissionID } from "@/permission/schema"
++import type { QuestionID } from "@/question/schema"
++
++const WAIT_BUDGET_MS = 30 * 60_000
++const RECENT_LIMIT = 256
++const REQUEST_LIMIT = 4096
++
++type Reading = { wall: number; monotonic: number }
++type InteractionID = string | PermissionID | QuestionID
++type Clock = {
++  read: () => Reading
++  after: (delay: number, callback: () => void) => () => void
++}
++
++const systemClock: Clock = {
++  read: () => ({ wall: Date.now(), monotonic: performance.now() }),
++  after(delay, callback) {
++    const timer = setTimeout(callback, delay)
++    timer.unref()
++    return () => clearTimeout(timer)
++  },
++}
++
++export type ScheduledTurnStatus = {
++  state: "active" | "waiting" | "expired" | "finished"
++  waitedMs: number
++  waitingSince?: number
++  deadlineAt?: number
++  childSessionIDs?: SessionID[]
++}
++
++export type ScheduledInteraction = {
++  answer(): boolean
++  finished(): void
++}
++
++type Turn = {
++  pending: Map<InteractionID, SessionID>
++  children: Set<SessionID>
++  expire: () => void
++  expired: boolean
++  finished: boolean
++  waitedMs: number
++  wait?: { since: Reading; elapsed: number }
++  stopTimer?: () => void
++}
++
++export type ScheduledMember = {
++  readonly sessionID: SessionID
++  readonly messageID: MessageID
++  readonly turn: Turn
++  readonly finished: () => void
++}
++
++export class ScheduledTurns {
++  private readonly members = new Map<SessionID, ScheduledMember>()
++  private readonly recent = new Map<SessionID, {
++    messageID: MessageID
++    status: ScheduledTurnStatus
++    children: Set<SessionID>
++  }>()
++  private readonly expiredRequests = new Set<InteractionID>()
++
++  constructor(private readonly clock: Clock = systemClock) {}
++
++  member(sessionID: SessionID): ScheduledMember | undefined {
++    return this.members.get(sessionID)
++  }
++
++  start(sessionID: SessionID, messageID: MessageID, expire: () => void): ScheduledMember | undefined {
++    if (this.members.has(sessionID) || this.recent.has(sessionID)) return
++    const turn: Turn = { pending: new Map(), children: new Set(), expire, expired: false, finished: false, waitedMs: 0 }
++    return this.addMember(sessionID, messageID, turn, true)
++  }
++
++  link(parent: ScheduledMember, sessionID: SessionID, messageID: MessageID): ScheduledMember | undefined {
++    if (!this.maySubmit(parent.sessionID, parent) || this.members.has(sessionID)) return
++    parent.turn.children.add(sessionID)
++    return this.addMember(sessionID, messageID, parent.turn, false)
++  }
++
++  private addMember(sessionID: SessionID, messageID: MessageID, turn: Turn, root: boolean): ScheduledMember {
++    const member: ScheduledMember = {
++      sessionID,
++      messageID,
++      turn,
++      finished: () => {
++        if (this.members.get(sessionID) !== member) return
++        const waitedMs = this.sample(turn)
++        this.members.delete(sessionID)
++        for (const [id, owner] of turn.pending) if (owner === sessionID) turn.pending.delete(id)
++        if (!turn.pending.size) this.endWait(turn, waitedMs)
++        if (!root) {
++          turn.children.delete(sessionID)
++          return
++        }
++        turn.finished = true
++        turn.waitedMs = waitedMs
++        turn.wait = undefined
++        turn.stopTimer?.()
++        turn.stopTimer = undefined
++        const status = { state: turn.expired ? "expired" : "finished", waitedMs: Math.floor(turn.waitedMs) } as const
++        this.recent.set(sessionID, { messageID, status, children: turn.children })
++        if (this.recent.size > RECENT_LIMIT) this.recent.delete(this.recent.keys().next().value!)
++      },
++    }
++    this.members.set(sessionID, member)
++    return member
++  }
++
++  maySubmit(sessionID: SessionID, member?: ScheduledMember): boolean {
++    if (this.members.get(sessionID) !== member) return false
++    if (!member) return true
++    this.sample(member.turn)
++    return !member.turn.expired && !member.turn.finished
++  }
++
++  status(sessionID: SessionID, messageID: MessageID): ScheduledTurnStatus | undefined {
++    const member = this.members.get(sessionID)
++    if (!member) {
++      const recent = this.recent.get(sessionID)
++      if (recent?.messageID === messageID) return this.withChildren(recent.status, recent.children)
++      return
++    }
++    if (member.messageID !== messageID) return
++    const { turn } = member
++    const waitedMs = Math.floor(this.sample(turn))
++    if (turn.expired) return this.withChildren({ state: "expired", waitedMs }, turn.children)
++    if (turn.finished) return this.withChildren({ state: "finished", waitedMs }, turn.children)
++    if (!turn.wait) return this.withChildren({ state: "active", waitedMs }, turn.children)
++    return this.withChildren({
++      state: "waiting",
++      waitedMs,
++      waitingSince: turn.wait.since.wall,
++      deadlineAt: this.clock.read().wall + WAIT_BUDGET_MS - waitedMs,
++    }, turn.children)
++  }
++
++  private withChildren(status: ScheduledTurnStatus, children: Set<SessionID>): ScheduledTurnStatus {
++    return children.size ? { ...status, childSessionIDs: Array.from(children) } : status
++  }
++
++  ask(sessionID: SessionID, id: InteractionID): ScheduledInteraction | undefined {
++    const member = this.members.get(sessionID)
++    if (!member) return
++    const { turn } = member
++    this.sample(turn)
++    if (turn.expired || turn.finished) {
++      this.rememberExpired(id)
++      return { answer: () => false, finished: () => {} }
++    }
++    turn.pending.set(id, sessionID)
++    if (!turn.wait) {
++      turn.wait = { since: this.clock.read(), elapsed: 0 }
++      this.arm(turn, WAIT_BUDGET_MS - turn.waitedMs)
++    }
++    const close = (waitedMs = this.sample(turn)) => {
++      if (!turn.pending.delete(id)) return
++      if (!turn.pending.size) this.endWait(turn, waitedMs)
++    }
++    return {
++      answer: () => {
++        const waitedMs = this.sample(turn)
++        if (turn.expired || turn.finished || !turn.pending.has(id)) return false
++        close(waitedMs)
++        return true
++      },
++      finished: () => close(),
++    }
++  }
++
++  wasExpired(id: InteractionID): boolean {
++    return this.expiredRequests.has(id)
++  }
++
++  private endWait(turn: Turn, waitedMs: number) {
++    turn.waitedMs = waitedMs
++    turn.wait = undefined
++    turn.stopTimer?.()
++    turn.stopTimer = undefined
++  }
++
++  private arm(turn: Turn, remaining: number) {
++    turn.stopTimer = this.clock.after(Math.max(1, Math.ceil(remaining)), () => {
++      turn.stopTimer = undefined
++      const waited = this.sample(turn)
++      if (turn.wait && !turn.expired && !turn.finished) this.arm(turn, WAIT_BUDGET_MS - waited)
++    })
++  }
++
++  private sample(turn: Turn): number {
++    if (turn.expired || turn.finished || !turn.wait) return turn.waitedMs
++    const now = this.clock.read()
++    const wait = turn.wait
++    wait.elapsed = Math.max(wait.elapsed, now.wall - wait.since.wall, now.monotonic - wait.since.monotonic)
++    const waited = turn.waitedMs + wait.elapsed
++    if (waited < WAIT_BUDGET_MS) return waited
++
++    turn.waitedMs = WAIT_BUDGET_MS
++    turn.expired = true
++    turn.stopTimer?.()
++    turn.stopTimer = undefined
++    for (const id of turn.pending.keys()) this.rememberExpired(id)
++    turn.expire()
++    return WAIT_BUDGET_MS
++  }
++
++  private rememberExpired(id: InteractionID) {
++    this.expiredRequests.add(id)
++    if (this.expiredRequests.size > REQUEST_LIMIT) this.expiredRequests.delete(this.expiredRequests.values().next().value!)
++  }
++}
++
++export const scheduledTurns = new ScheduledTurns()
+diff --git a/packages/opencode/test/session/scheduled-turn.test.ts b/packages/opencode/test/session/scheduled-turn.test.ts
+new file mode 100644
+index 0000000000..744bde7f8c
+--- /dev/null
++++ b/packages/opencode/test/session/scheduled-turn.test.ts
+@@ -0,0 +1,93 @@
++import { expect, test } from "bun:test"
++import { ScheduledTurns } from "../../src/session/scheduled-turn"
++import { MessageID, SessionID } from "../../src/session/schema"
++
++function fixture() {
++  let wall = 0
++  let monotonic = 0
++  const timers = new Set<() => void>()
++  const turns = new ScheduledTurns({
++    read: () => ({ wall, monotonic }),
++    after: (_delay, callback) => {
++      timers.add(callback)
++      return () => { timers.delete(callback) }
++    },
++  })
++  return {
++    turns,
++    advance(by: number, wallAdvance = by) {
++      monotonic += by
++      wall += wallAdvance
++    },
++    wake() {
++      for (const timer of [...timers]) timer()
++    },
++  }
++}
++
++test("AC-SCHED-022: cumulative wait excludes active work and counts overlapping requests once", () => {
++  const { advance, turns } = fixture()
++  const session = SessionID.descending()
++  const message = MessageID.ascending()
++  let expires = 0
++  const owner = turns.start(session, message, () => { expires++ })!
++  const question = turns.ask(session, "question-1")!
++  advance(8 * 60_000)
++  const permission = turns.ask(session, "permission-1")!
++  advance(8 * 60_000)
++  expect(question.answer()).toBe(true)
++  advance(4 * 60_000)
++  expect(permission.answer()).toBe(true)
++  advance(60 * 60_000)
++  expect(turns.status(session, message)).toEqual({ state: "active", waitedMs: 20 * 60_000 })
++
++  const later = turns.ask(session, "question-2")!
++  advance(10 * 60_000)
++  expect(later.answer()).toBe(false)
++  expect(turns.wasExpired("question-2")).toBe(true)
++  expect(expires).toBe(1)
++  expect(turns.status(session, message)).toEqual({ state: "expired", waitedMs: 30 * 60_000 })
++  owner.finished()
++  expect(turns.ask(session, "ordinary-next")).toBeUndefined()
++  expect(turns.status(session, message)?.state).toBe("expired")
++})
++
++test("AC-SCHED-023: the timer and reply checks enforce one boundary despite sleep and clock rollback", () => {
++  const { advance, turns, wake } = fixture()
++  const session = SessionID.descending()
++  const message = MessageID.ascending()
++  let expires = 0
++  turns.start(session, message, () => { expires++ })
++  const question = turns.ask(session, "question")!
++  advance(20 * 60_000, 0)
++  expect(turns.status(session, message)).toEqual({
++    state: "waiting", waitedMs: 20 * 60_000, waitingSince: 0, deadlineAt: 10 * 60_000,
++  })
++  advance(1, 30 * 60_000)
++  wake()
++  expect(question.answer()).toBe(false)
++  expect(expires).toBe(1)
++  expect(turns.status(SessionID.descending(), message)).toBeUndefined()
++})
++
++test("AC-SCHED-023: linked child shares the root wait budget and remains observable during cleanup", () => {
++  const { advance, turns, wake } = fixture()
++  const session = SessionID.descending()
++  const message = MessageID.ascending()
++  const childID = SessionID.descending()
++  const childMessage = MessageID.ascending()
++  const unrelated = SessionID.descending()
++  const root = turns.start(session, message, () => {})!
++  const child = turns.link(root, childID, childMessage)!
++  const question = turns.ask(childID, "child question")!
++  expect(turns.ask(unrelated, "ordinary question")).toBeUndefined()
++  advance(30 * 60_000)
++  wake()
++  expect(question.answer()).toBe(false)
++  root.finished()
++  expect(turns.status(session, message)).toEqual({
++    state: "expired", waitedMs: 30 * 60_000, childSessionIDs: [childID],
++  })
++  child.finished()
++  expect(turns.status(session, message)).toEqual({ state: "expired", waitedMs: 30 * 60_000 })
++})

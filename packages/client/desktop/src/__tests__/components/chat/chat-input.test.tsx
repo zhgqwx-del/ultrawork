@@ -57,6 +57,16 @@ describe("ChatInput", () => {
     expect(screen.getByRole("textbox")).toBeInTheDocument()
   })
 
+  it.each(["home", "reply"] as const)("opens a schedule draft from the %s composer", (variant) => {
+    const scheduleAction = vi.fn()
+    const onSend = vi.fn()
+    render(<ChatInput {...defaultProps} variant={variant} value="每天早上8点提醒我喝水" onSend={onSend} scheduleAction={scheduleAction} />)
+    fireEvent.click(screen.getByRole("button", { name: "schedule.fromChat" }))
+    expect(scheduleAction).toHaveBeenCalledOnce()
+    expect(onSend).not.toHaveBeenCalled()
+    expect(screen.getByRole("textbox")).toHaveValue("每天早上8点提醒我喝水")
+  })
+
   it("renders with custom placeholder", () => {
     // Default variant is "reply", which appends the newline hint.
     render(<ChatInput {...defaultProps} placeholder="Type here..." />)

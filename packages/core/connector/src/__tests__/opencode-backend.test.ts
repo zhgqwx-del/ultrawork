@@ -95,6 +95,16 @@ describe("OpenCodeBackend", () => {
       })
     })
 
+    it("forwards the caller's message ID without altering ordinary chat tool rules", async () => {
+      const backend = track(makeBackend())
+      await backend.prompt("s1", "scheduled prompt", { messageID: "msg_scheduled" })
+      expect(mockApi.promptAsync).toHaveBeenCalledWith(
+        "s1",
+        "scheduled prompt",
+        expect.objectContaining({ messageID: "msg_scheduled", tools: { "orchestrator_*": false } }),
+      )
+    })
+
     it("prompt -> promptAsync forwards an explicit tools map verbatim", async () => {
       const backend = track(makeBackend())
       await backend.prompt("s1", "hello", { tools: { task: false } })
@@ -162,6 +172,21 @@ describe("OpenCodeBackend", () => {
       const ref = await backend.createSession({})
       expect(mockApi.createSession).toHaveBeenCalledWith({})
       expect(ref).toEqual({ id: "new-session", backend: "opencode", directory: "/Users/张三/my project" })
+    })
+
+    it("AC-SCHED-009/024: rejects a different workspace before creating any session", async () => {
+      mockApi.createSession.mockResolvedValueOnce({ id: "incorrect-session", directory: "/current" })
+      const backend = track(makeBackend({ workingDirectory: "/current" }))
+      await expect(backend.createSession({ directory: "/saved" })).rejects.toThrow("workspace")
+      expect(mockApi.createSession).not.toHaveBeenCalled()
+    })
+
+    it("reports the directory returned by OpenCode when it resolves the scoped path", async () => {
+      mockApi.createSession.mockResolvedValueOnce({ id: "new-session", directory: "/resolved" })
+      const backend = track(makeBackend({ workingDirectory: "/selected" }))
+      await expect(backend.createSession({ directory: "/selected" })).resolves.toMatchObject({
+        id: "new-session", directory: "/resolved",
+      })
     })
   })
 

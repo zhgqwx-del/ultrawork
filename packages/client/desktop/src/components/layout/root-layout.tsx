@@ -11,6 +11,7 @@ import { ConnectionBanner } from "@/components/layout/connection-banner"
 // app — a session that finishes while the user is on Settings, or on another session, still
 // has to reach them.
 import { Notifications } from "@/lib/notifications/notifications"
+import { ScheduledNotifications } from "@/lib/notifications/scheduled-notifications"
 
 /**
  * Root layout - wraps all pages with shared sidebar context and sidebar UI.
@@ -38,6 +39,7 @@ export function RootLayout() {
     <ChannelSessionsProvider>
     <SessionsProvider>
       <Notifications />
+      <ScheduledNotifications />
       <SidebarProvider>
         <div className="flex h-screen overflow-hidden bg-[var(--sidebar-bg)]">
           <LeftSidebar />

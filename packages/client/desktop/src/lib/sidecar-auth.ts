@@ -55,6 +55,10 @@ export function sidecarAuthHeaders(): Record<string, string> {
   return { Authorization: `Basic ${token}` }
 }
 
+export function currentSidecarCredentials(): SidecarCredentials | null {
+  return credentials
+}
+
 /** Test seam. */
 export function __setSidecarCredentialsForTest(next: SidecarCredentials | null): void {
   credentials = next

@@ -88,6 +88,7 @@ export interface SessionRef {
 }
 
 export interface CreateSessionOptions {
+  /** Workspace for the new session. OpenCode callers use a Connector scoped to this directory. */
   directory?: string
   /** Namespaced agent id to bind the new session to, e.g. "acp:claude". */
   agentId?: string
@@ -120,6 +121,10 @@ export interface PromptAttachment {
 export interface PromptOptions {
   /** opencode persona agent (build/plan/...) — distinct from boundAgentId. */
   agent?: string
+  /** OpenCode user-message ID for callers that need to reconcile a specific submission. */
+  messageID?: string
+  /** Managed OpenCode registers a scheduled turn before ordinary execution. */
+  scheduled?: boolean
   /**
    * Files to attach to this prompt. Only backends whose `capabilities.image` is
    * true accept these; the others throw rather than silently dropping them.

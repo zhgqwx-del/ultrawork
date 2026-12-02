@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { realpathSync } from "node:fs"
-import type { Connector, ConnectorEvent, Unsubscribe } from "@agent/connector"
+import type { Connector, ConnectorEvent, OpenCodeBackend, Unsubscribe } from "@agent/connector"
 import { OPENCODE_DEFAULT_AGENT_ID, parseAgentId } from "@agent/connector"
-import type { SendMessageResponse } from "@agent/api-client"
+import type { PermissionRequest, QuestionRequest, SendMessageResponse } from "@agent/api-client"
 import type { Orchestrator } from "./orchestrator"
-import type { TaskStatus } from "./types"
+import type { OwnedChildTurn, TaskStatus } from "./types"
 
 // Agent-driven delegate (ADR-031 ②, D-1/D-2): the host MCP shim calls
 // POST /orchestration/delegate, which lands here. Blocking semantics by
@@ -49,6 +49,8 @@ export interface DelegateRecord {
   endedAt?: number
   error?: string
 }
+
+type DelegateAdmission = (record: DelegateRecord & { sessionId: string }, deadlineAt: number) => Promise<OwnedChildTurn | undefined>
 
 /** D-2 deliverable contract — the JSON the MCP tool result carries back. */
 export interface DelegateResult {
@@ -99,13 +101,28 @@ function extractArtifactPaths(messages: SendMessageResponse[]): string[] {
   return [...paths]
 }
 
+export type DelegateInteraction = { delegateId: string; sessionId: string } & (
+  | { kind: "permission"; request: PermissionRequest }
+  | { kind: "question"; request: QuestionRequest }
+)
+
+export type DelegateInteractionReply = {
+  ownerSessionId?: string
+  sessionId: string
+  workspace: string
+  requestId: string
+} & (
+  | { kind: "permission"; reply: "once" | "always" | "reject" }
+  | { kind: "question"; answers?: string[][] }
+)
+
 export type DelegateEvent =
-  /** Route-level SSE first frame (composed from list()); the manager itself never emits it. */
-  | { type: "delegate.snapshot"; properties: { delegates: DelegateRecord[] } }
+  /** Route-level SSE first frame, followed by incremental events. */
+  | { type: "delegate.snapshot"; properties: { delegates: DelegateRecord[]; interactions: DelegateInteraction[] } }
   | { type: "delegate.updated"; properties: { delegate: DelegateRecord } }
   /** permission.asked/replied from the child session, relayed for the DelegateDock. */
   | {
-      type: "delegate.permission"
+      type: "delegate.permission" | "delegate.question"
       properties: { delegateId: string; workspace: string; sessionId: string; event: ConnectorEvent }
     }
 
@@ -115,6 +132,13 @@ export class DelegateRequestError extends Error {
   constructor(message: string) {
     super(message)
     this.name = "DelegateRequestError"
+  }
+}
+
+export class DelegateInteractionUnavailableError extends Error {
+  constructor() {
+    super("Delegate interaction is no longer active")
+    this.name = "DelegateInteractionUnavailableError"
   }
 }
 
@@ -132,7 +156,11 @@ const TITLE_MAX = 48
 
 export class DelegateManager {
   private records = new Map<string, DelegateRecord>()
+  private interactions = new Map<string, Map<string, DelegateInteraction>>()
+  private replying = new Set<DelegateInteraction>()
   private handlers = new Set<DelegateEventHandler>()
+  private admissionHandlers = new Set<DelegateAdmission>()
+  private ownedTurns = new Map<string, OwnedChildTurn>()
   /** One long-lived hidden opencode parent shared by ALL delegate children (sidebar guard). */
   private hiddenParentId: Promise<string> | undefined
   private readonly now: () => number
@@ -163,6 +191,7 @@ export class DelegateManager {
     }
     this.records.set(record.id, record)
     this.emitUpdated(record)
+    const earlyInteractions: ConnectorEvent[] = []
 
     try {
       const parentSessionId =
@@ -175,27 +204,31 @@ export class DelegateManager {
         timeoutMs: req.timeoutMs,
         parentSessionId,
         title: `[delegate] ${req.task.slice(0, TITLE_MAX)}`,
-        onEvent: (event) => {
-          if (event.type === "permission.asked" || event.type === "permission.replied") {
-            this.emit({
-              type: "delegate.permission",
-              properties: {
-                delegateId: record.id,
-                workspace,
-                sessionId: (event.properties as Record<string, any>)?.sessionID ?? "",
-                event,
-              },
-            })
+        beforePrompt: async (sessionId, deadlineAt) => {
+          for (const handler of this.admissionHandlers) {
+            const turn = await handler({ ...record, sessionId }, deadlineAt)
+            if (turn) {
+              this.ownedTurns.set(record.id, turn)
+              return turn
+            }
           }
+        },
+        onEvent: (event) => {
+          if (!interactionKind(event.type)) return
+          if (record.sessionId) this.observeInteraction(record, event)
+          else earlyInteractions.push(event)
         },
       })
       record.sessionId = handle.sessionId
       this.emitUpdated(record)
+      for (const event of earlyInteractions) this.observeInteraction(record, event)
+      earlyInteractions.length = 0
 
       const result = await handle.done
       record.status = result.status
       record.endedAt = this.now()
       record.error = result.error
+      this.interactions.delete(record.id)
       this.emitUpdated(record)
       this.prune()
 
@@ -210,9 +243,12 @@ export class DelegateManager {
       record.status = "failed"
       record.endedAt = this.now()
       record.error = err instanceof Error ? err.message : String(err)
+      this.interactions.delete(record.id)
       this.emitUpdated(record)
       this.prune()
       throw err
+    } finally {
+      this.ownedTurns.delete(record.id)
     }
   }
 
@@ -222,12 +258,102 @@ export class DelegateManager {
     return [...this.records.values()].reverse()
   }
 
+  /** Throwing from an admission handler prevents the child prompt. */
+  subscribeBeforePrompt(handler: DelegateAdmission): () => void {
+    this.admissionHandlers.add(handler)
+    return () => { this.admissionHandlers.delete(handler) }
+  }
+
+  snapshot(): Extract<DelegateEvent, { type: "delegate.snapshot" }> {
+    return {
+      type: "delegate.snapshot",
+      properties: {
+        delegates: this.list(),
+        interactions: [...this.interactions.values()].flatMap((requests) => [...requests.values()]),
+      },
+    }
+  }
+
+  /** A reply uses the child's existing binding, credentials and working directory. */
+  async replyInteraction(delegateId: string, body: DelegateInteractionReply): Promise<void> {
+    const record = this.records.get(delegateId)
+    const key = `${body.kind}:${body.requestId}`
+    const pending = this.interactions.get(delegateId)?.get(key)
+    const ownedTurn = this.ownedTurns.get(delegateId)
+    if (!record || record.status !== "running" || ownedTurn?.acceptsInteractions() === false || record.ownerSessionId !== body.ownerSessionId ||
+        record.sessionId !== body.sessionId || record.workspace !== body.workspace ||
+        !pending || pending.sessionId !== body.sessionId || this.replying.has(pending)) {
+      throw new DelegateInteractionUnavailableError()
+    }
+    this.replying.add(pending)
+    try {
+      const connector = this.deps.connectorFor(record.workspace)
+      const sessionID = body.sessionId
+      const requestID = body.requestId
+      if (parseAgentId(record.agentId).source === "acp") {
+        const backend = connector.getBackend("acp")
+        if (!backend || body.kind !== "permission") throw new DelegateInteractionUnavailableError()
+        await backend.replyPermission(sessionID, requestID, body.reply)
+      } else {
+        const backend = connector.getBackend<OpenCodeBackend>("opencode")
+        if (!backend) throw new DelegateInteractionUnavailableError()
+        // Recheck the OpenCode request's actual session because its reply API is
+        // addressed by request ID alone. A cached event never authorizes a reply.
+        const requests = await (body.kind === "permission" ? backend.api.listPermissions() : backend.api.listQuestions())
+        if (record.status !== "running" || ownedTurn?.acceptsInteractions() === false || this.interactions.get(delegateId)?.get(key) !== pending ||
+            !requests.some((item) => item.id === requestID && item.sessionID === sessionID)) {
+          throw new DelegateInteractionUnavailableError()
+        }
+        if (body.kind === "permission") await backend.replyPermission(sessionID, requestID, body.reply)
+        else if (body.answers !== undefined) await backend.api.replyQuestion(requestID, body.answers)
+        else await backend.api.rejectQuestion(requestID)
+      }
+      if (this.interactions.get(delegateId)?.get(key) === pending) {
+        // Clear on the confirmed reply even when its upstream SSE is delayed.
+        this.observeInteraction(record, body.kind === "permission"
+          ? { type: "permission.replied", properties: { sessionID, requestID, reply: body.reply } }
+          : body.answers !== undefined
+            ? { type: "question.replied", properties: { sessionID, requestID, answers: body.answers } }
+            : { type: "question.rejected", properties: { sessionID, requestID } })
+      }
+    } finally {
+      this.replying.delete(pending)
+    }
+  }
+
   subscribe(handler: DelegateEventHandler): Unsubscribe {
     this.handlers.add(handler)
     return () => this.handlers.delete(handler)
   }
 
   // --- internals ---
+
+  private observeInteraction(record: DelegateRecord, event: ConnectorEvent): void {
+    const kind = interactionKind(event.type)
+    const sessionId = record.sessionId
+    const properties = event.properties as { sessionID?: unknown; id?: unknown; requestID?: unknown }
+    if (!kind || !sessionId || record.status !== "running" || properties.sessionID !== sessionId) return
+
+    const asked = event.type === "permission.asked" || event.type === "question.asked"
+    const requestId = asked ? properties.id : properties.requestID ?? properties.id
+    if (typeof requestId !== "string" || requestId.length === 0) return
+    const key = `${kind}:${requestId}`
+    const requests = this.interactions.get(record.id)
+    if (asked) {
+      const fields = { delegateId: record.id, sessionId }
+      const pending = kind === "permission"
+        ? { ...fields, kind, request: event.properties as PermissionRequest }
+        : { ...fields, kind, request: event.properties as QuestionRequest }
+      if (requests?.has(key)) return
+      if (requests) requests.set(key, pending)
+      else this.interactions.set(record.id, new Map([[key, pending]]))
+    } else {
+      if (!requests?.delete(key)) return
+      if (!requests.size) this.interactions.delete(record.id)
+    }
+    this.emit({ type: kind === "permission" ? "delegate.permission" : "delegate.question",
+      properties: { delegateId: record.id, workspace: record.workspace, sessionId, event } })
+  }
 
   /** Default OpenCode members follow the issuing turn's actual model, including local fallback. */
   private async delegateModel(req: DelegateRequest, workspace: string): Promise<string | undefined> {
@@ -350,4 +476,9 @@ export class DelegateManager {
       }
     }
   }
+}
+
+function interactionKind(type: string): DelegateInteraction["kind"] | undefined {
+  if (type === "permission.asked" || type === "permission.replied") return "permission"
+  if (type === "question.asked" || type === "question.replied" || type === "question.rejected") return "question"
 }

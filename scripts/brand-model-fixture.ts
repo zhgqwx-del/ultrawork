@@ -18,8 +18,8 @@ export function assertModelBrandIdentity(messages: Array<{ role: string; content
   return name
 }
 
-export function brandModelFixture(workspaceFor: (namespace: string) => string) {
-  const requests: Array<{ namespace: string; productName: string; team: boolean; tools: string[]; toolResults: number; called?: string }> = []
+export function brandModelFixture(workspaceFor: (namespace: string, scheduled: boolean) => string) {
+  const requests: Array<{ namespace: string; productName: string; team: boolean; tools: string[]; toolResults: number; called?: string; held?: true }> = []
   const failures: string[] = []
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0, idleTimeout: 0,
@@ -35,8 +35,11 @@ export function brandModelFixture(workspaceFor: (namespace: string) => string) {
         }
         const productName = assertModelBrandIdentity(body.messages ?? [], namespace)
         const teamPrompt = body.messages?.some((message) => message.role === "user" && JSON.stringify(message.content).includes("probe:opencode-team")) ?? false
+        const scheduledTeam = body.messages?.some((message) => message.role === "user" && JSON.stringify(message.content).includes("probe:opencode-team-scheduled")) ?? false
         const results = body.messages?.filter((message) => message.role === "tool") ?? []
         const tools = body.tools?.map((tool) => tool.function.name) ?? []
+        const stops = tools.length > 0 && body.messages?.some((message) =>
+          message.role === "user" && JSON.stringify(message.content).includes("probe:scheduled-stop"))
         // OpenCode also asks its small model for titles/summaries using the
         // transcript but without tools. Those requests are not the agent turn.
         const team = teamPrompt && tools.length > 0
@@ -46,15 +49,35 @@ export function brandModelFixture(workspaceFor: (namespace: string) => string) {
           const name = tools.find((tool) => tool.endsWith(suffix))
           assert(name, `Real OpenCode did not expose the managed ${suffix} MCP tool`)
           call = { name, args: results.length
-            ? { agentId: "acp:brand-member", task: "probe:member-answer", cwd: workspaceFor(namespace), timeoutMs: 15_000 }
-            : { cwd: workspaceFor(namespace) } }
+            ? { agentId: "acp:brand-member", task: "probe:member-answer", cwd: workspaceFor(namespace, scheduledTeam), timeoutMs: 15_000 }
+            : { cwd: workspaceFor(namespace, scheduledTeam) } }
         }
         if (team && results.length >= 2) {
           const text = JSON.stringify(results.at(-1)?.content)
           assert(text.includes("completed") && text.includes(`brand_probe_${namespace}`), "OpenCode delegate result did not come from its brand's actual member")
           assert(!text.includes(`brand_probe_${namespace === "mywork" ? "ultrawork" : "mywork"}`), "OpenCode received the other brand's result")
         }
-        requests.push({ namespace, productName, team, tools, toolResults: results.length, ...(call ? { called: call.name } : {}) })
+        requests.push({ namespace, productName, team, tools, toolResults: results.length,
+          ...(call ? { called: call.name } : {}), ...(stops ? { held: true as const } : {}),
+        })
+        if (stops) {
+          const encoder = new TextEncoder()
+          let cancelled = false
+          const frame = (content: string) => encoder.encode(`data: ${JSON.stringify({
+            choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+          })}\n\n`)
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(frame("native-scheduled-stop-partial "))
+            },
+            async pull(controller) {
+              await Bun.sleep(50)
+              if (!cancelled) controller.enqueue(frame("waiting "))
+            },
+            cancel() { cancelled = true },
+          })
+          return new Response(stream, { headers: { "Content-Type": "text/event-stream" } })
+        }
         const frames = call ? [
           { choices: [{ index: 0, delta: { role: "assistant", content: null, tool_calls: [{ index: 0, id: `call_${results.length}`, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } }] }, finish_reason: null }] },
           { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },

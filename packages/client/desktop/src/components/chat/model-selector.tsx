@@ -5,7 +5,7 @@ import { useApi } from "@/lib/use-api"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { OPENCODE_ZEN_PROVIDER_ID, isFreeZenModel } from "@/lib/free-model"
-import type { Provider, ProviderModel } from "@agent/api-client"
+import type { ApiClient, Provider, ProviderModel } from "@agent/api-client"
 
 interface ModelSelectorProps {
   currentModel: string
@@ -14,6 +14,8 @@ interface ModelSelectorProps {
   className?: string
   /** Native tooltip on the trigger — used to explain the model's scope (018). */
   title?: string
+  /** Omit for the chat client's workspace. Null disables selection until a workspace is valid. */
+  workspace?: string | null
 }
 
 interface FlatModel {
@@ -24,10 +26,14 @@ interface FlatModel {
   isFree?: boolean
 }
 
-// Module-level TTL cache to avoid ~2.1MB /provider fetch on every popover open
+interface CachedModels {
+  models: FlatModel[]
+  timestamp: number
+}
+
+// Cache the /provider list by client (profile, credentials, and default workspace) and override.
 const CACHE_TTL = 5 * 60 * 1000
-let cachedModels: FlatModel[] | null = null
-let cacheTimestamp = 0
+let modelCache = new WeakMap<ApiClient, Map<string | undefined, CachedModels>>()
 
 function flattenProviders(providers: Provider[]): FlatModel[] {
   const flat: FlatModel[] = []
@@ -47,47 +53,46 @@ function flattenProviders(providers: Provider[]): FlatModel[] {
 }
 
 export function clearModelCache() {
-  cachedModels = null
-  cacheTimestamp = 0
+  modelCache = new WeakMap()
 }
 
-export function ModelSelector({ currentModel, onModelChange, onOpenModelDialog, className, title }: ModelSelectorProps) {
+export function ModelSelector({ currentModel, onModelChange, onOpenModelDialog, className, title, workspace }: ModelSelectorProps) {
   const [open, setOpen] = useState(false)
-  const [models, setModels] = useState<FlatModel[]>(cachedModels || [])
-  const [loading, setLoading] = useState(false)
-  const [search, setSearch] = useState("")
   const api = useApi()
+  const [loaded, setLoaded] = useState<{ api: ApiClient; workspace: string | undefined; models: FlatModel[] }>()
+  const [search, setSearch] = useState("")
   const { t } = useI18n()
+  const cached = workspace === null ? undefined : modelCache.get(api)?.get(workspace)
+  const models = cached?.models ?? (loaded?.api === api && loaded.workspace === workspace ? loaded.models : undefined)
+  const enabled = workspace !== null
 
   // On popover open: reset search, load from cache, refresh if stale
   useEffect(() => {
-    if (!open) return
+    if (!open || workspace === null) return
     setSearch("")
-    if (cachedModels) setModels(cachedModels)
-
-    const isStale = !cachedModels || Date.now() - cacheTimestamp > CACHE_TTL
-    if (!isStale) return
+    const cache = modelCache
+    const cached = cache.get(api)?.get(workspace)
+    if (cached && Date.now() - cached.timestamp <= CACHE_TTL) return
 
     let cancelled = false
-    // Show spinner only when no cached data
-    if (!cachedModels) setLoading(true)
-
-    api.getProviders()
-      .then((providers: Provider[]) => {
-        if (cancelled) return
-        const flat = flattenProviders(providers)
-        cachedModels = flat
-        cacheTimestamp = Date.now()
-        setModels(flat)
-        setLoading(false)
+    const providers = workspace === undefined ? api.getProviders() : api.getProviders(workspace)
+    providers
+      .then((providers) => {
+        if (cancelled || cache !== modelCache) return
+        const models = flattenProviders(providers)
+        const entries = cache.get(api) ?? new Map<string | undefined, CachedModels>()
+        entries.set(workspace, { models, timestamp: Date.now() })
+        cache.set(api, entries)
+        setLoaded({ api, workspace, models })
       })
       .catch(() => {
-        if (!cancelled) setLoading(false)
+        if (!cancelled) setLoaded({ api, workspace, models: [] })
       })
     return () => { cancelled = true }
-  }, [open, api])
+  }, [open, api, workspace])
 
   const filteredModels = useMemo(() => {
+    if (!models) return []
     if (!search) return models
     const q = search.toLowerCase()
     return models.filter(
@@ -100,13 +105,14 @@ export function ModelSelector({ currentModel, onModelChange, onOpenModelDialog, 
     : t("model.noModel")
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open && enabled} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
           title={title}
+          disabled={!enabled}
           className={cn(
-            "flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs text-[var(--color-fg-muted)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-fg)]",
+            "flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs text-[var(--color-fg-muted)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-fg)] disabled:pointer-events-none disabled:opacity-50",
             className
           )}
         >
@@ -131,7 +137,7 @@ export function ModelSelector({ currentModel, onModelChange, onOpenModelDialog, 
           </div>
         </div>
         <div className="max-h-60 overflow-y-auto scrollbar-soft">
-          {loading ? (
+          {!models ? (
             <div className="flex items-center justify-center py-4">
               <Loader2 className="size-4 animate-spin text-[var(--color-fg-muted)]" />
             </div>

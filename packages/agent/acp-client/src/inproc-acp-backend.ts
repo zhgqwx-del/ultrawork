@@ -22,6 +22,7 @@ import type {
   Unsubscribe,
 } from "@agent/connector"
 import { ACP_BACKEND_KIND, makeAgentId, parseAgentId } from "@agent/connector"
+import { TurnCancelledError } from "@agent/orchestrator"
 import type { SendMessageResponse } from "@agent/api-client"
 import type { ACPManager } from "./acp-manager.js"
 
@@ -63,13 +64,15 @@ export class InProcACPBackend implements AgentBackend {
     // agent-level default says.
     const sessionId = await this.manager.createSession(rawId, opts.directory, opts.clientSessionId, {
       orchestrate: false,
+      workspaceConnection: true,
     })
     return { id: sessionId, backend: this.kind, directory: opts.directory }
   }
 
   /** Blocking semantics: resolves at StopReason — the turn's terminal state. */
-  async prompt(sessionId: string, text: string, _opts?: PromptOptions): Promise<void> {
-    await this.manager.prompt(sessionId, text)
+  async prompt(sessionId: string, text: string, opts?: PromptOptions): Promise<void> {
+    const result = await this.manager.prompt(sessionId, text, opts?.scheduled ? opts.messageID : undefined)
+    if (opts?.scheduled && result === "cancelled") throw new TurnCancelledError("The scheduled delegate was cancelled")
   }
 
   async cancel(sessionId: string): Promise<void> {

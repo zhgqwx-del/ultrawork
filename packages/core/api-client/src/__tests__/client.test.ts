@@ -208,6 +208,18 @@ describe("ApiClient", () => {
       expect(result).toEqual(messages)
     })
 
+    it("abortTurn sends the exact message ID and does not accept a legacy abort response", async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({ state: "conflict" }))
+      expect(await client.abortTurn("ses_target", "msg_original")).toBe("conflict")
+      expect(mockFetch).toHaveBeenCalledWith("http://localhost:4096/session/ses_target/abort_turn", expect.objectContaining({
+        method: "POST", body: JSON.stringify({ messageID: "msg_original" }),
+      }))
+
+      mockFetch.mockResolvedValueOnce(jsonResponse(true))
+      await expect(client.abortTurn("ses_target", "msg_original")).rejects.toThrow(/turn stop result/)
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+    })
+
     it("getTodos", async () => {
       const todos = [{ content: "step 1", status: "in_progress", priority: "high" }]
       mockFetch.mockResolvedValueOnce(jsonResponse(todos))
@@ -341,6 +353,20 @@ describe("ApiClient", () => {
       await client.promptAsync("s1", "Hello", { tools: {} })
       const body = JSON.parse(mockFetch.mock.calls[0][1].body)
       expect(body.tools).toBeUndefined()
+    })
+
+    it("AC-SCHED-022: a scheduled prompt uses marked admission and requires its acknowledgement", async () => {
+      mockFetch.mockResolvedValueOnce(emptyResponse(204))
+      await client.promptAsync("ses_target", "same user message", { scheduled: true, messageID: "msg_anchor" })
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        "http://localhost:4096/session/ses_target/scheduled_prompt_async",
+        expect.objectContaining({ method: "POST", body: JSON.stringify({ parts: [{ type: "text", text: "same user message" }], messageID: "msg_anchor" }) }),
+      )
+      mockFetch.mockResolvedValueOnce(emptyResponse(200))
+      await expect(client.promptAsync("ses_target", "ambiguous", { scheduled: true, messageID: "msg_anchor" }))
+        .rejects.toThrow(/acknowledge/)
+      await expect(client.promptAsync("ses_target", "missing anchor", { scheduled: true })).rejects.toThrow(/message ID/)
+      expect(mockFetch).toHaveBeenCalledTimes(2)
     })
 
     it("promptAsync - throws on error", async () => {
@@ -484,6 +510,26 @@ describe("ApiClient", () => {
         models: [{ id: "gpt-4", name: "GPT-4" }],
         connected: ["gpt-4"],
       }])
+    })
+
+    it("getProviders can override only this request's workspace using the current backend and auth", async () => {
+      const workspaceClient = new ApiClient({
+        baseUrl: "https://backend.example.com",
+        username: "alice",
+        password: "secret",
+        workingDirectory: "/app/workspace",
+      })
+      const taskWorkspace = String.raw`D:\客户\Project %20`
+      mockFetch.mockResolvedValue(jsonResponse({ all: [], connected: [] }))
+
+      await workspaceClient.getProviders(taskWorkspace)
+      await workspaceClient.getProviders()
+      expect(mockFetch.mock.calls[0][0]).toBe("https://backend.example.com/provider")
+      expect(mockFetch.mock.calls[0][1].headers).toMatchObject({
+        "Authorization": `Basic ${btoa("alice:secret")}`,
+        "x-opencode-directory": encodeURIComponent(taskWorkspace),
+      })
+      expect(mockFetch.mock.calls[1][1].headers["x-opencode-directory"]).toBe(encodeURIComponent("/app/workspace"))
     })
 
     it("getProviderAuth", async () => {

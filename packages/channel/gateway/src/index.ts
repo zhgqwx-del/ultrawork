@@ -1,4 +1,5 @@
-import { initializeManagedBrandContext, sidecarPort } from "@agent/brand/node";
+import { initializeManagedBrandContext, readNativeControl, sidecarPort } from "@agent/brand/node";
+import { join } from "node:path";
 
 import { ChannelManager } from "./channel-manager.js";
 import { Bridge } from "./bridge.js";
@@ -10,11 +11,12 @@ import { createWeChatAdapter, qrApi } from "./adapters/wechat/index.js";
 import { createWeChatQRProvider } from "./adapters/wechat/qr-provider.js";
 import { createWeComAdapter, createWeComQRProvider } from "./adapters/wecom/index.js";
 import { createFeishuAdapter, createFeishuQRProvider } from "./adapters/feishu/index.js";
+import { ScheduledDeliveryTargets } from "./scheduled-delivery.js";
 
 // The Tauri host picks the port and injects it; the literal is the fallback for
 // a standalone run (tests, `bun run`). Read `server.port` afterwards, never this
 // — with port 0 the kernel picks and only the server knows.
-initializeManagedBrandContext();
+const context = initializeManagedBrandContext();
 
 const GATEWAY_PORT = sidecarPort("GATEWAY_PORT", 4097);
 
@@ -38,7 +40,15 @@ async function main() {
   const auth = requireSidecarAuth("channel-gateway");
   console.log("Channel Gateway starting...");
 
-  const manager = new ChannelManager();
+  const managedPipe = context && process.env.ULTRAWORK_SCHEDULER_CONTROL === "stdin-v1";
+  delete process.env.ULTRAWORK_SCHEDULER_CONTROL;
+  const controlToken = managedPipe ? (await readNativeControl(Bun.stdin.stream()))?.deliveryControlToken : undefined;
+  let delivery: ScheduledDeliveryTargets | undefined;
+  const manager = new ChannelManager((config, message) => delivery?.observe(config, message));
+  if (controlToken && context) {
+    try { delivery = new ScheduledDeliveryTargets(join(context.dataRoot, "scheduled-delivery-targets.sqlite"), manager); }
+    catch { console.warn("[Gateway] Scheduled delivery is unavailable"); }
+  }
   const bridge = new Bridge();
   await bridge.init();
 
@@ -65,7 +75,7 @@ async function main() {
   qrRegistry.registerProvider(createWeComQRProvider());
   qrRegistry.registerProvider(createFeishuQRProvider());
 
-  const app = createApp(manager, qrRegistry, auth, bridge);
+  const app = createApp(manager, qrRegistry, auth, bridge, delivery && controlToken ? { book: delivery, controlToken } : undefined);
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -85,6 +95,7 @@ async function main() {
     await manager.shutdown();
     await bridge.shutdown();
     server.stop();
+    delivery?.close();
     process.exit(0);
   };
 

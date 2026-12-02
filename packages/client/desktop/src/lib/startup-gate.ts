@@ -3,19 +3,18 @@ import type { BrandIdentity } from "@agent/brand"
 import { APP_BRAND } from "./brand"
 import { loadSidecarPorts } from "./sidecar-ports"
 import { loadSidecarCredentials } from "./sidecar-auth"
+import { isNativeDesktop } from "./desktop-runtime"
+import { hydrateOpenCodeProfile, OpenCodeRecoveryRequired, type DesktopOpenCodeProfile, type OpenCodeRecovery } from "./opencode-profile"
+
+export { isNativeDesktop } from "./desktop-runtime"
 
 export interface StartupStatus {
   state: "ready" | "blocked"
   brand: BrandIdentity
   reason?: string
   paths?: Record<string, string>
-}
-
-/** Browser fixtures opt in explicitly; a broken native IPC is never a fallback. */
-export function isNativeDesktop(): boolean {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false
-  const fixture = (window as Window & { __ULTRAWORK_BROWSER_TEST__?: boolean }).__ULTRAWORK_BROWSER_TEST__
-  return !(import.meta.env.DEV && fixture === true)
+  openCodeProfile?: DesktopOpenCodeProfile
+  openCodeRecovery?: OpenCodeRecovery
 }
 
 function statusFrom(value: unknown): StartupStatus {
@@ -33,6 +32,7 @@ export interface StartupGateDependencies {
   status: () => Promise<unknown>
   ports: (strict?: boolean) => Promise<unknown>
   credentials: (strict?: boolean) => Promise<unknown>
+  openCodeProfile?: () => Promise<DesktopOpenCodeProfile>
 }
 
 /** No credentials, ports, workspace or business providers are touched on Blocked. */
@@ -41,12 +41,21 @@ export async function openStartupGate(deps: StartupGateDependencies = {
   status: () => invoke("get_startup_status"),
   ports: loadSidecarPorts,
   credentials: loadSidecarCredentials,
+  openCodeProfile: hydrateOpenCodeProfile,
 }): Promise<StartupStatus> {
   try {
     if (deps.native) {
       const status = statusFrom(await deps.status())
       if (status.state === "blocked") return status
       await Promise.all([deps.ports(true), deps.credentials(true)])
+      if (deps.openCodeProfile) {
+        try {
+          return { ...status, openCodeProfile: await deps.openCodeProfile() }
+        } catch (error) {
+          if (error instanceof OpenCodeRecoveryRequired) return { ...status, openCodeRecovery: error.recovery }
+          throw error
+        }
+      }
       return status
     }
     await Promise.all([deps.ports(false), deps.credentials(false)])

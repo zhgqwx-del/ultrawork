@@ -240,15 +240,20 @@ export class OpenCodeBackend implements AgentBackend {
   // --- control surface ---
 
   async createSession(opts: CreateSessionOptions = {}): Promise<SessionRef> {
+    if (opts.directory !== undefined && opts.directory !== this.options.workingDirectory) {
+      throw new Error("The requested workspace must match the OpenCode Connector workspace")
+    }
     const session = await this.api.createSession({
       parentID: opts.parentSessionId,
       title: opts.title,
     })
-    return { id: session.id, backend: this.kind, directory: opts.directory ?? this.options.workingDirectory }
+    return { id: session.id, backend: this.kind, directory: session.directory ?? this.options.workingDirectory }
   }
 
   async prompt(sessionId: string, text: string, opts?: PromptOptions): Promise<void> {
     await this.api.promptAsync(sessionId, text, {
+      ...(opts?.messageID !== undefined ? { messageID: opts.messageID } : {}),
+      ...(opts?.scheduled ? { scheduled: true } : {}),
       agent: opts?.agent,
       model: opts?.model,
       attachments: opts?.attachments?.map((a) => ({

@@ -13,6 +13,10 @@ Ultrawork 提供桌面 AI Agent 工作环境。用户可在本地工作区与 Op
 | 测试、跨平台约定和合入门禁 | [工程约定](../engineering.md) |
 | 讨论与长期决策 | [讨论索引](../discussions/README.md) · [ADR 索引](../decisions/README.md) |
 
+## 在途业务变更
+
+[桌面定时任务](../../changes/002-scheduled-tasks/change.md)按普通聊天能力对齐的方案分切片交付，包含竞品、产品和交互设计、技术方案与验收场景。
+
 ## 首个业务变更
 
 [首个变更草稿](../../changes/001-first-slice/change.md)的业务目标待定。明确目标后，用 [STDD 研发工作流](workflows.md) 补齐范围、场景和实施方案，再进入交付。

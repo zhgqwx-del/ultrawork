@@ -179,7 +179,7 @@ export class ApiClient {
       headers["Authorization"] = `Basic ${credentials}`
     }
 
-    if (this.workingDirectory) {
+    if (this.workingDirectory && headers["x-opencode-directory"] === undefined) {
       headers["x-opencode-directory"] = encodeURIComponent(this.workingDirectory)
     }
 
@@ -308,6 +308,32 @@ export class ApiClient {
     })
   }
 
+  /** Stop only the identified turn on compatible Ultrawork-managed OpenCode. */
+  async abortTurn(sessionId: string, messageId: string): Promise<"requested" | "not_active" | "conflict"> {
+    const result = await this.request<{ state?: unknown }>(`/session/${encodeURIComponent(sessionId)}/abort_turn`, {
+      method: "POST",
+      body: JSON.stringify({ messageID: messageId }),
+    })
+    if (result?.state === "requested" || result?.state === "not_active" || result?.state === "conflict") return result.state
+    throw new Error("OpenCode did not return a turn stop result")
+  }
+
+  async getScheduledTurn(sessionId: string, messageId: string): Promise<{
+    state: "active" | "waiting" | "expired" | "finished"
+    waitedMs: number
+    deadlineAt?: number
+    waitingSince?: number
+    terminalReason?: "interaction_timeout"
+    childSessionIDs?: string[]
+  }> {
+    const data = await this.request<Awaited<ReturnType<ApiClient["getScheduledTurn"]>>>(
+      `/session/${encodeURIComponent(sessionId)}/scheduled_turn/${encodeURIComponent(messageId)}`,
+    )
+    if (!["active", "waiting", "expired", "finished"].includes(data?.state) ||
+        !Number.isFinite(data.waitedMs) || data.waitedMs < 0) throw new Error("Invalid scheduled turn status")
+    return data
+  }
+
   async revertSession(sessionId: string, messageID: string): Promise<void> {
     await this.request<void>(`/session/${sessionId}/revert`, {
       method: "POST",
@@ -397,8 +423,11 @@ export class ApiClient {
 
   // --- Provider ---
 
-  async getProviders(): Promise<Provider[]> {
-    const raw = await this.request<ProviderResponse>("/provider")
+  async getProviders(workingDirectory?: string): Promise<Provider[]> {
+    const options = workingDirectory === undefined ? undefined : {
+      headers: { "x-opencode-directory": encodeURIComponent(workingDirectory) },
+    }
+    const raw = await this.request<ProviderResponse>("/provider", options)
     const connectedSet = new Set(raw.connected || [])
     return (raw.all || []).map((p) => {
       const models = Object.values(p.models || {})
@@ -558,6 +587,8 @@ export class ApiClient {
     sessionId: string,
     message: string,
     options?: {
+      messageID?: string
+      scheduled?: boolean
       agent?: string
       model?: string
       tools?: Record<string, boolean>
@@ -566,6 +597,7 @@ export class ApiClient {
       attachments?: FilePartInput[]
     },
   ): Promise<void> {
+    if (options?.scheduled && !options.messageID) throw new Error("A scheduled prompt requires a message ID")
     const parts: PromptPartInput[] = []
     // An attachment-only prompt (user pastes an image and hits enter) is legal, but
     // an empty text part is not — omit it rather than sending `{type:"text",text:""}`.
@@ -576,6 +608,9 @@ export class ApiClient {
     }
 
     const requestBody: PromptAsyncRequest = { parts }
+    if (options?.messageID !== undefined) {
+      requestBody.messageID = options.messageID
+    }
     if (options?.agent) {
       requestBody.agent = options.agent
     }
@@ -598,8 +633,9 @@ export class ApiClient {
     // Safe to bound: this endpoint hands the turn off and answers 204 immediately —
     // the model's actual work streams back over SSE, not this response. Without a
     // ceiling a wedged server leaves `sending` true forever with no error path.
+    const path = options?.scheduled ? "scheduled_prompt_async" : "prompt_async"
     const { response } = await fetchWithTimeout(
-      `${this.baseUrl}/session/${sessionId}/prompt_async`,
+      `${this.baseUrl}/session/${sessionId}/${path}`,
       {
         method: "POST",
         headers: this.buildHeaders(),
@@ -611,6 +647,7 @@ export class ApiClient {
     if (!response.ok) {
       throw new Error(`promptAsync failed: ${response.status} ${response.statusText}`)
     }
+    if (options?.scheduled && response.status !== 204) throw new Error("OpenCode did not acknowledge scheduled admission")
     // Returns 204 No Content — no body to parse
   }
 

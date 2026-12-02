@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Run the four already-built sidecars for Ultrawork and MyWork in one disposable
- * HOME. No app/WebView, rebuild, model prompt, real credentials, or port-based
- * process cleanup. Usage: bun run --bun scripts/verify-brand-sidecars.ts [--keep] [--agents]
+ * HOME. No app/WebView, rebuild, real credentials, or port-based process cleanup.
+ * Usage: bun run --bun scripts/verify-brand-sidecars.ts [--keep] [--agents] [--models] [--schedules]
  * Optional --target <native-tauri-triple> selects existing binaries.
  * --binaries-dir <dir> probes an unpacked application's actual sidecars instead
  * (without the source tree's -target suffix), including relocated/Unicode paths.
@@ -36,12 +36,13 @@ const binaryDirectoryArg = binaryDirectoryIndex < 0 ? undefined : argv[binaryDir
 if (binaryDirectoryIndex >= 0 && (!binaryDirectoryArg || binaryDirectoryArg.startsWith("--"))) throw new Error("--binaries-dir requires a directory")
 const binaryDirectory = binaryDirectoryArg ? resolve(binaryDirectoryArg) : undefined
 const keep = argv.includes("--keep")
-const models = argv.includes("--models")
+const schedules = argv.includes("--schedules")
+const models = argv.includes("--models") || schedules
 const agents = argv.includes("--agents") || models
 if (!target || target !== nativeTarget()) throw new Error("--target must name this machine's native Tauri target")
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--target" || argv[i] === "--binaries-dir") { i++; continue }
-  if (!["--keep", "--agents", "--models"].includes(argv[i])) throw new Error(`Unknown argument: ${argv[i]}`)
+  if (!["--keep", "--agents", "--models", "--schedules"].includes(argv[i])) throw new Error(`Unknown argument: ${argv[i]}`)
 }
 const binaries = Object.fromEntries(ROLES.map((role) => [role, binaryDirectory
   ? join(binaryDirectory, `${NAMES[role]}${process.platform === "win32" ? ".exe" : ""}`)
@@ -72,6 +73,10 @@ interface Instance {
   children: OwnedChild[]
   workspace: string
   marker: string
+  password: string
+  scheduleControl?: string
+  deliveryControl?: string
+  opencodeStartedAt?: string
 }
 const root = realpathSync(mkdtempSync(join(tmpdir(), "uw-brand-sidecars-")))
 const home = join(root, "home")
@@ -79,7 +84,7 @@ const temporary = join(root, "tmp")
 mkdirSync(home)
 mkdirSync(temporary)
 const samePassword = randomBytes(32).toString("hex")
-const auth = `Basic ${Buffer.from(`opencode:${samePassword}`).toString("base64")}`
+const authorization = (instance: Instance) => `Basic ${Buffer.from(`opencode:${instance.password}`).toString("base64")}`
 const reservations: Reservation[] = []
 const instances: Instance[] = []
 const agentState = new Map<Instance, { single: string; meta: string; team: string; run: string }>()
@@ -122,7 +127,7 @@ function isolatedEnv(instance: Instance): NodeJS.ProcessEnv {
     TMPDIR: temporary, TMP: temporary, TEMP: temporary,
     OPENCODE_TEST_HOME: home, OPENCODE_TEST_MANAGED_CONFIG_DIR: join(root, "managed-empty"),
     OPENCODE_APP_NAME: instance.context.identity.namespace,
-    OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: samePassword,
+    OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: instance.password,
     OPENCODE_BASE_URL: `http://127.0.0.1:${instance.ports.opencode}`,
     OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_MODELS_FETCH: "1",
     OPENCODE_DISABLE_DEFAULT_PLUGINS: "1", OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
@@ -136,7 +141,7 @@ function isolatedEnv(instance: Instance): NodeJS.ProcessEnv {
       } },
       mcp: { orchestrator: { type: "local", enabled: true, command: [binaries.acp, "delegate-mcp", "--brand-context", instance.contextFile] } },
     } : {}) }),
-    ULTRAWORK_SIDECAR_USERNAME: "opencode", ULTRAWORK_SIDECAR_PASSWORD: samePassword,
+    ULTRAWORK_SIDECAR_USERNAME: "opencode", ULTRAWORK_SIDECAR_PASSWORD: instance.password,
     ULTRAWORK_BRAND_CONTEXT: JSON.stringify(instance.context),
     ULTRAWORK_BRAND_CONTEXT_FILE: instance.contextFile, ULTRAWORK_BRAND_MANAGED: "1",
     ULTRAWORK_APP_ROOT: instance.context.appRoot, ULTRAWORK_SKILLS_DIR: instance.context.skillsRoot,
@@ -152,8 +157,11 @@ function launch(instance: Instance, role: Role): OwnedChild {
   // The actual host starts OpenCode before the ACP port is known. Its MCP shim
   // must therefore discover ACP through its own brand/instance registry.
   if (role === "opencode" && models) delete env.ACP_CLIENT_PORT
+  const scheduleControl = role === "acp" ? instance.scheduleControl : undefined
+  const deliveryControl = role === "acp" || role === "gateway" ? instance.deliveryControl : undefined
+  if (scheduleControl || deliveryControl) env.ULTRAWORK_SCHEDULER_CONTROL = "stdin-v1"
   const child = spawn(binaries[role], args, {
-    cwd: instance.workspace, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    cwd: instance.workspace, env, stdio: [scheduleControl || deliveryControl ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true,
   })
   const owned: OwnedChild = { role, brand: instance.context.identity.brandId, child, log: "", done: Promise.resolve(), exited: false }
   owned.done = new Promise<void>((yes) => {
@@ -164,13 +172,33 @@ function launch(instance: Instance, role: Role): OwnedChild {
     owned.log = (owned.log + chunk.toString()).slice(-32_768)
   })
   instance.children.push(owned)
+  if (scheduleControl || deliveryControl) {
+    child.stdin!.on("error", () => { owned.log += "Scheduler bootstrap failed\n" })
+    child.stdin!.end(JSON.stringify({ schemaVersion: 1, schedulerControlToken: scheduleControl, deliveryControlToken: deliveryControl }) + "\n")
+  }
   return owned
+}
+
+function publishFixturePorts(instance: Instance) {
+  const engine = instance.children.filter(({ role, exited }) => role === "opencode" && !exited).at(-1)
+  writeFileSync(instance.context.portsRegistryPath, JSON.stringify({
+    brandId: instance.context.identity.brandId, instanceId: instance.context.instanceId,
+    acp: { port: instance.ports.acp }, gateway: { port: instance.ports.gateway },
+    opencode: { port: instance.ports.opencode, pid: engine?.child.pid,
+      identity: engine?.child.pid && { pid: engine.child.pid, startedAt: instance.opencodeStartedAt } },
+  }))
 }
 
 async function request(instance: Instance, role: Role, route: string, method = "GET", body?: unknown): Promise<any> {
   checkNotInterrupted()
   const response = await fetch(`http://127.0.0.1:${instance.ports[role]}${route}`, {
-    method, headers: { Authorization: auth, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    method, headers: {
+      Authorization: authorization(instance),
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(route.startsWith("/scheduling/") && instance.scheduleControl ? {
+        "X-Ultrawork-Schedule-Control": instance.scheduleControl,
+      } : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(12_000),
   })
   const text = await response.text()
@@ -229,7 +257,16 @@ async function makeInstance(identity: BrandIdentity): Promise<Instance> {
   // a shared database behind different workspace filters.
   const workspace = join(root, "workspace")
   mkdirSync(workspace, { recursive: true })
-  const instance: Instance = { context, contextFile, ports: {} as Record<Role, number>, children: [], workspace, marker: `brand_probe_${ns}` }
+  const instance: Instance = {
+    context, contextFile, ports: {} as Record<Role, number>, children: [], workspace, marker: `brand_probe_${ns}`,
+    password: schedules && instances.length ? randomBytes(32).toString("hex") : samePassword,
+    ...(schedules ? { scheduleControl: randomBytes(32).toString("hex"), deliveryControl: randomBytes(32).toString("hex") } : {}),
+  }
+  if (schedules) {
+    mkdirSync(configRoot, { recursive: true })
+    mkdirSync(context.dataRoot, { recursive: true })
+    writeFileSync(join(configRoot, "opencode-profile.json"), JSON.stringify({ schemaVersion: 1, profile: { kind: "managed" } }), { mode: 0o600 })
+  }
   instances.push(instance)
   const reserved = new Map<Role, Reservation>()
   for (const role of ROLES) {
@@ -237,12 +274,12 @@ async function makeInstance(identity: BrandIdentity): Promise<Instance> {
     reserved.set(role, reservation)
     instance.ports[role] = reservation.port
   }
-  writeFileSync(context.portsRegistryPath, JSON.stringify({
-    brandId: identity.brandId, instanceId: context.instanceId, acp: { port: instance.ports.acp },
-  }))
+  publishFixturePorts(instance)
   // Release only the intended reservation immediately before its child binds.
   // A competing listener is a test failure; it is never stopped or reused.
   for (const role of ROLES) { await release(reserved.get(role)!); launch(instance, role) }
+  instance.opencodeStartedAt = randomBytes(16).toString("hex")
+  publishFixturePorts(instance)
   return instance
 }
 
@@ -321,7 +358,7 @@ async function verifyAgents(instance: Instance, foreign: Instance) {
   assert(readFileSync(join(instance.context.dataRoot, "team-sessions.json"), "utf8").includes(team.session.id))
   assert(!JSON.stringify(await request(foreign, "acp", "/orchestration/team/sessions")).includes(team.session.id))
   const forbidden = await fetch(`http://127.0.0.1:${instance.ports.acp}/orchestration/delegate`, {
-    method: "POST", headers: { Authorization: auth, "Content-Type": "application/json" },
+    method: "POST", headers: { Authorization: authorization(instance), "Content-Type": "application/json" },
     body: JSON.stringify({ workspace: instance.workspace, agentId: "acp:brand-single", task: "must be rejected" }),
   })
   assert.equal(forbidden.status, 403, "Team member allowlist stopped enforcing")
@@ -406,12 +443,238 @@ async function verifyOpenCodeModels(instance: Instance, foreign: Instance) {
   pass(`${instance.context.identity.productName}: real OpenCode single turn and Team tool loop → registry-bound delegate MCP → ACP member; owner metadata preserved`)
 }
 
+interface ScheduleRun {
+  id: string
+  state: string
+  reason: string | null
+  session_id: string | null
+  message_id: string | null
+  scheduled_at: number | null
+  workspace: string | null
+}
+
+async function waitForSchedule(
+  instance: Instance, jobId: string, until: number, terminal: "completed" | "stopped" = "completed",
+): Promise<ScheduleRun> {
+  while (Date.now() < until) {
+    const { runs } = await request(instance, "acp", `/scheduling/history?jobId=${jobId}`) as { runs: ScheduleRun[] }
+    const run = runs[0]
+    if (run?.state === terminal) {
+      assert.equal(runs.length, 1, "One occurrence must have one ledger record")
+      return run
+    }
+    assert(!run || ["queued", "starting", "submitted"].includes(run.state), `Schedule ended as ${run?.state}: ${run?.reason}`)
+    await Bun.sleep(500)
+  }
+  throw new Error("Scheduled run did not reach a proven terminal state")
+}
+
+async function verifySchedules(instance: Instance, customServer: Instance) {
+  assert.deepEqual(await request(instance, "acp", "/scheduling/status"), {
+    state: "ready", supportedModes: ["opencode", "external", "team"],
+  })
+  const bareDelivery = await fetch(`http://127.0.0.1:${instance.ports.gateway}/channel/scheduled-delivery/targets`, {
+    headers: { Authorization: authorization(instance) },
+  })
+  assert.equal(bareDelivery.status, 403)
+  await bareDelivery.body?.cancel()
+  assert.deepEqual(await request(instance, "acp", "/scheduling/delivery-targets"), { targets: [] })
+  for (const token of [undefined, customServer.scheduleControl]) {
+    const denied = await fetch(`http://127.0.0.1:${instance.ports.acp}/scheduling/jobs`, {
+      headers: {
+        Authorization: authorization(instance),
+        ...(token ? { "X-Ultrawork-Schedule-Control": token } : {}),
+      },
+    })
+    assert.equal(denied.status, 403, "Shared Basic auth or another brand's control must not read task data")
+    await denied.body?.cancel()
+  }
+  const workspace = join(root, "schedule-workspace")
+  mkdirSync(workspace)
+  const due = Math.ceil((Date.now() + 9_000) / 60_000) * 60_000
+  const date = new Date(due).toISOString()
+  const definition = {
+    title: "Native schedule",
+    prompt: "probe:scheduled-trigger",
+    workspace, agentId: "opencode:default", mode: { kind: "single" },
+    model: "brand-probe/offline",
+    schedule: { kind: "once", date: date.slice(0, 10), time: date.slice(11, 16), timeZone: "UTC" },
+  }
+  const automatic = await request(instance, "acp", "/scheduling/jobs", "PUT", { definition, enabled: true })
+  const run = await waitForSchedule(instance, automatic.id, due + 20_000)
+  assert.equal(run.scheduled_at, due)
+  assert.equal(run.workspace, workspace)
+  assert(run.session_id)
+  const query = `?directory=${encodeURIComponent(workspace)}`
+  const original = await request(instance, "opencode", `/session/${run.session_id}${query}`)
+  assert.equal(original.directory, workspace)
+  const history = await request(instance, "opencode", `/session/${run.session_id}/message${query}`)
+  assert(JSON.stringify(history).includes(`${instance.context.identity.namespace}-opencode-single-ok`))
+  assert.equal(history.filter((message: { info: { role: string } }) => message.info.role === "user").length, 1)
+  assert.deepEqual((await request(customServer, "acp", "/scheduling/jobs")).jobs, [])
+  pass("Native ACP fired a real scheduled OpenCode turn without WebView; private control and brand isolation held")
+
+  const stoppable = await request(instance, "acp", "/scheduling/jobs", "PUT", {
+    definition: { ...definition, title: "Native stop", prompt: "probe:scheduled-stop" }, enabled: false,
+  })
+  const stopDraft = await request(instance, "acp", "/scheduling/run", "POST", {
+    jobId: stoppable.id, requestKey: "fixture-stop",
+  })
+  let activeRun: ScheduleRun | undefined
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { runs } = await request(instance, "acp", `/scheduling/history?jobId=${stoppable.id}`) as { runs: ScheduleRun[] }
+    const active = runs[0]
+    if (active?.state === "submitted" && active.session_id && active.message_id && modelFixture?.requests.some((entry) =>
+      entry.namespace === instance.context.identity.namespace && entry.held)) {
+      const messages: { info: { parentID?: string; time: { completed?: number } }; parts: { type: string }[] }[] =
+        await request(instance, "opencode", `/session/${active.session_id}/message${query}`)
+      if (messages.some(({ info, parts }) => info.parentID === active.message_id && !info.time.completed &&
+        parts.some(({ type }) => type === "step-start"))) {
+        activeRun = active
+        break
+      }
+    }
+    await Bun.sleep(100)
+  }
+  assert(activeRun, "Managed scheduled turn did not reach the held native model")
+  assert.equal(activeRun.id, stopDraft.run.id)
+  assert.deepEqual(await request(instance, "acp", "/scheduling/stop", "POST", { runId: activeRun.id }), { ok: true })
+  const stopped = await waitForSchedule(instance, stoppable.id, Date.now() + 20_000, "stopped")
+  const stoppedHistory = await request(instance, "opencode", `/session/${stopped.session_id}/message${query}`)
+  assert.equal(stopped.reason, "user_stop")
+  assert(stoppedHistory.some((entry: { info: { parentID?: string; error?: { name?: string } } }) =>
+    entry.info.parentID === activeRun.message_id && entry.info.error?.name === "MessageAbortedError"))
+  pass("Compiled ACP stopped the owned OpenCode message and only released it after durable abortion evidence")
+
+  for (const fixture of [
+    { agentId: "acp:brand-single", mode: { kind: "single" }, prompt: "probe:single-answer" },
+    { agentId: "acp:brand-leader", mode: { kind: "team", memberIds: ["acp:brand-member"] }, prompt: "probe:leader-delegate" },
+    { agentId: "opencode:default", mode: { kind: "team", memberIds: ["acp:brand-member"] }, prompt: "probe:opencode-team-scheduled" },
+  ]) {
+    const job = await request(instance, "acp", "/scheduling/jobs", "PUT", {
+      definition: { ...definition, ...fixture, title: `Native ${fixture.agentId} ${fixture.mode.kind}` }, enabled: false,
+    })
+    await request(instance, "acp", "/scheduling/run", "POST", { jobId: job.id, requestKey: "fixture-backend" })
+    const completed = await waitForSchedule(instance, job.id, Date.now() + 22_000)
+    assert(completed.session_id)
+    const route = fixture.agentId.startsWith("acp:") ? `/acp/session/${completed.session_id}/messages`
+      : `/session/${completed.session_id}/message${query}`
+    const response = await request(instance, fixture.agentId.startsWith("acp:") ? "acp" : "opencode", route)
+    const messages = fixture.agentId.startsWith("acp:") ? response.messages : response
+    assert.equal(messages.filter((message: { info: { role: string } }) => message.info.role === "user").length, 1)
+    assert(JSON.stringify(messages).includes(fixture.mode.kind === "team" && fixture.agentId === "opencode:default"
+      ? `${instance.context.identity.namespace}-opencode-team-ok` : instance.marker))
+    if (fixture.mode.kind === "team") {
+      const delegates = (await request(instance, "acp", "/orchestration/delegates")).delegates
+      assert(delegates.some((entry: { status: string; ownerSessionId?: string }) =>
+        entry.status === "completed" && entry.ownerSessionId === completed.session_id))
+    }
+    pass(`Native ${fixture.agentId} ${fixture.mode.kind} finished through the configured chat backend`)
+  }
+
+  const restartJob = await request(instance, "acp", "/scheduling/jobs", "PUT", {
+    definition: { ...definition, title: "Engine restart during scheduled stream", prompt: "probe:scheduled-stop" }, enabled: false,
+  })
+  await request(instance, "acp", "/scheduling/run", "POST", { jobId: restartJob.id, requestKey: "fixture-engine-restart" })
+  let beforeRestart: ScheduleRun | undefined
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { runs } = await request(instance, "acp", `/scheduling/history?jobId=${restartJob.id}`) as { runs: ScheduleRun[] }
+    const active = runs[0]
+    if (active?.state === "submitted" && active.session_id && active.message_id) {
+      const messages: { info: { parentID?: string }; parts: { type: string }[] }[] =
+        await request(instance, "opencode", `/session/${active.session_id}/message${query}`)
+      if (messages.some(({ info, parts }) => info.parentID === active.message_id && parts.some(({ type }) => type === "step-start"))) {
+        beforeRestart = active
+        break
+      }
+    }
+    await Bun.sleep(100)
+  }
+  assert(beforeRestart?.session_id)
+  const previousEngine = instance.children.filter((entry) => entry.role === "opencode").at(-1)!
+  previousEngine.child.kill("SIGKILL")
+  await Promise.race([previousEngine.done, Bun.sleep(4_000)])
+  assert(previousEngine.exited, "Owned OpenCode did not exit during interruption fixture")
+  launch(instance, "opencode")
+  await healthy(instance, "opencode")
+  instance.opencodeStartedAt = randomBytes(16).toString("hex")
+  publishFixturePorts(instance)
+  let recovered: ScheduleRun | undefined
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const { runs } = await request(instance, "acp", `/scheduling/history?jobId=${restartJob.id}`) as { runs: ScheduleRun[] }
+    recovered = runs[0]
+    if (recovered?.state === "interrupted") break
+    await Bun.sleep(250)
+  }
+  assert.equal(recovered?.state, "interrupted")
+  assert.equal(recovered?.reason, "engine_restarted")
+  const afterEngineRestart = await request(instance, "opencode", `/session/${beforeRestart.session_id}/message${query}`)
+  assert.equal(afterEngineRestart.filter((entry: { info: { role: string } }) => entry.info.role === "user").length, 1)
+  pass("A verified OpenCode process restart interrupted the original scheduled turn without replaying it")
+
+  // Explicitly select the other isolated test server as a custom endpoint. It
+  // deliberately uses different credentials from the local managed server.
+  writeFileSync(join(instance.context.configRoot, "opencode-profile.json"), JSON.stringify({
+    schemaVersion: 1,
+    profile: {
+      kind: "custom", baseUrl: `http://127.0.0.1:${customServer.ports.opencode}`,
+      username: "opencode", password: customServer.password,
+    },
+  }), { mode: 0o600 })
+  const denied = await request(instance, "acp", "/scheduling/run", "POST", {
+    jobId: automatic.id, requestKey: "fixture-previous-backend",
+  })
+  let previousBackend: ScheduleRun | undefined
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const { runs } = await request(instance, "acp", `/scheduling/history?jobId=${automatic.id}`) as { runs: ScheduleRun[] }
+    previousBackend = runs.find((candidate) => candidate.id === denied.run.id)
+    if (previousBackend?.state === "failed") break
+    await Bun.sleep(200)
+  }
+  assert.equal(previousBackend?.state, "failed")
+  assert.equal(previousBackend?.reason, "profile_changed")
+  assert.equal(previousBackend?.session_id, null, "A saved task must not create a session in a different profile")
+  pass("Changing OpenCode settings did not redirect an already authorized task")
+
+  const manual = await request(instance, "acp", "/scheduling/jobs", "PUT", {
+    definition: { ...definition, title: "Native custom draft" }, enabled: false,
+  })
+  const submitted = await request(instance, "acp", "/scheduling/run", "POST", { jobId: manual.id, requestKey: "fixture-custom" })
+  const customRun = await waitForSchedule(instance, manual.id, Date.now() + 20_000)
+  assert.equal(customRun.id, submitted.run.id)
+  assert.equal(customRun.scheduled_at, null)
+  assert(customRun.session_id)
+  const customSession = await request(customServer, "opencode", `/session/${customRun.session_id}${query}`)
+  assert.equal(customSession.directory, workspace)
+  const customHistory = await request(customServer, "opencode", `/session/${customRun.session_id}/message${query}`)
+  assert(JSON.stringify(customHistory).includes(`${customServer.context.identity.namespace}-opencode-single-ok`))
+  const managedSessions = await request(instance, "opencode", `/session${query}`)
+  assert(!managedSessions.some((entry: { id: string }) => entry.id === customRun.session_id))
+  pass("Native ACP used the selected custom OpenCode endpoint and its own credentials without falling back locally")
+
+  const old = instance.children.filter((entry) => entry.role === "acp").at(-1)!
+  old.child.kill("SIGTERM")
+  await Promise.race([old.done, Bun.sleep(4000)])
+  assert(old.exited, "ACP did not stop during schedule restart test")
+  instance.scheduleControl = randomBytes(32).toString("hex")
+  launch(instance, "acp")
+  await healthy(instance, "acp")
+  const replay = await request(instance, "acp", "/scheduling/run", "POST", {
+    jobId: manual.id, requestKey: "fixture-custom",
+  })
+  assert.equal(replay.run.id, customRun.id)
+  assert.equal(replay.run.state, "completed")
+  const restored = await request(customServer, "opencode", `/session/${customRun.session_id}/message${query}`)
+  assert.equal(restored.filter((message: { info: { role: string } }) => message.info.role === "user").length, 1)
+  pass("Native ACP restart retained the original completed run and did not submit a second turn")
+}
+
 try {
   console.log(`Using ${target}; isolated HOME: ${home}`)
-  if (models) modelFixture = brandModelFixture((namespace) => {
+  if (models) modelFixture = brandModelFixture((namespace, scheduled) => {
     const instance = instances.find((candidate) => candidate.context.identity.namespace === namespace)
     assert(instance, "Unknown offline model namespace")
-    return instance.workspace
+    return scheduled ? join(root, "schedule-workspace") : instance.workspace
   })
   const first = await makeInstance(DEFAULT_BRAND)
   const second = await makeInstance(resolveIdentity({ brandId: "mywork", productName: "MyWork" }))
@@ -428,7 +691,7 @@ try {
     assert.equal(response.status, 401, `${instance.context.identity.brandId}/${role} accepted the wrong password`)
     await response.body?.cancel()
   }
-  pass("Same-password control: both brands answer independently; all 8 services reject a wrong password")
+  pass(`${schedules ? "Distinct-credential control" : "Same-password control"}: both brands answer independently; all 8 services reject a wrong password`)
   await verifyData(first, second)
   await verifyData(second, first)
   // Re-read A after B writes, so brand B cannot silently overwrite A's roots.
@@ -463,6 +726,7 @@ try {
     }
   }
 
+  if (schedules) await verifySchedules(first, second)
   await stop(first)
   for (const role of ROLES) await healthy(second, role)
   assert.equal(second.children.filter((owned) => !owned.exited).length, ROLES.length)

@@ -1,0 +1,248 @@
+diff --git a/packages/opencode/src/question/index.ts b/packages/opencode/src/question/index.ts
+index 13470f0a02..2bfa4f1a06 100644
+--- a/packages/opencode/src/question/index.ts
++++ b/packages/opencode/src/question/index.ts
+@@ -4,6 +4,7 @@ import { BusEvent } from "@/bus/bus-event"
+ import { InstanceState } from "@/effect/instance-state"
+ import { makeRuntime } from "@/effect/run-service"
+ import { SessionID, MessageID } from "@/session/schema"
++import { scheduledTurns, type ScheduledInteraction } from "@/session/scheduled-turn"
+ import { Log } from "@/util/log"
+ import z from "zod"
+ import { QuestionID } from "./schema"
+@@ -85,6 +86,7 @@ export namespace Question {
+   interface PendingEntry {
+     info: Request
+     deferred: Deferred.Deferred<Answer[], RejectedError>
++    interaction?: ScheduledInteraction
+   }
+
+   interface State {
+@@ -99,8 +101,8 @@ export namespace Question {
+       questions: Info[]
+       tool?: { messageID: MessageID; callID: string }
+     }) => Effect.Effect<Answer[], RejectedError>
+-    readonly reply: (input: { requestID: QuestionID; answers: Answer[] }) => Effect.Effect<void>
+-    readonly reject: (requestID: QuestionID) => Effect.Effect<void>
++    readonly reply: (input: { requestID: QuestionID; answers: Answer[] }) => Effect.Effect<"expired" | void>
++    readonly reject: (requestID: QuestionID) => Effect.Effect<"expired" | void>
+     readonly list: () => Effect.Effect<Request[]>
+   }
+
+@@ -145,14 +147,24 @@ export namespace Question {
+           questions: input.questions,
+           tool: input.tool,
+         }
+-        pending.set(id, { info, deferred })
+-        yield* bus.publish(Event.Asked, info)
+-
+-        return yield* Effect.ensuring(
+-          Deferred.await(deferred),
+-          Effect.sync(() => {
++        const interaction = scheduledTurns.ask(info.sessionID, id)
++        if (interaction && scheduledTurns.wasExpired(id)) return yield* new RejectedError()
++        return yield* Effect.gen(function* () {
++          pending.set(id, { info, deferred, interaction })
++          yield* bus.publish(Event.Asked, info)
++          return yield* Deferred.await(deferred)
++        }).pipe(
++          Effect.onInterrupt(() =>
++            Effect.gen(function* () {
++              if (pending.delete(id)) {
++                yield* bus.publish(Event.Rejected, { sessionID: info.sessionID, requestID: id })
++              }
++            }),
++          ),
++          Effect.ensuring(Effect.sync(() => {
+             pending.delete(id)
+-          }),
++            interaction?.finished()
++          })),
+         )
+       })
+
+@@ -160,9 +172,11 @@ export namespace Question {
+         const pending = (yield* InstanceState.get(state)).pending
+         const existing = pending.get(input.requestID)
+         if (!existing) {
++          if (scheduledTurns.wasExpired(input.requestID)) return "expired" as const
+           log.warn("reply for unknown request", { requestID: input.requestID })
+           return
+         }
++        if (existing.interaction?.answer() === false) return "expired" as const
+         pending.delete(input.requestID)
+         log.info("replied", { requestID: input.requestID, answers: input.answers })
+         yield* bus.publish(Event.Replied, {
+@@ -177,9 +191,11 @@ export namespace Question {
+         const pending = (yield* InstanceState.get(state)).pending
+         const existing = pending.get(requestID)
+         if (!existing) {
++          if (scheduledTurns.wasExpired(requestID)) return "expired" as const
+           log.warn("reject for unknown request", { requestID })
+           return
+         }
++        if (existing.interaction?.answer() === false) return "expired" as const
+         pending.delete(requestID)
+         log.info("rejected", { requestID })
+         yield* bus.publish(Event.Rejected, {
+@@ -202,12 +218,15 @@ export namespace Question {
+
+   const { runPromise } = makeRuntime(Service, defaultLayer)
+
+-  export async function ask(input: {
+-    sessionID: SessionID
+-    questions: Info[]
+-    tool?: { messageID: MessageID; callID: string }
+-  }): Promise<Answer[]> {
+-    return runPromise((s) => s.ask(input))
++  export async function ask(
++    input: {
++      sessionID: SessionID
++      questions: Info[]
++      tool?: { messageID: MessageID; callID: string }
++    },
++    signal?: AbortSignal,
++  ): Promise<Answer[]> {
++    return runPromise((s) => s.ask(input), { signal })
+   }
+
+   export async function reply(input: { requestID: QuestionID; answers: Answer[] }) {
+diff --git a/packages/opencode/src/tool/plan.ts b/packages/opencode/src/tool/plan.ts
+index e91bc3faa2..647c90bdb5 100644
+--- a/packages/opencode/src/tool/plan.ts
++++ b/packages/opencode/src/tool/plan.ts
+@@ -22,21 +22,24 @@ export const PlanExitTool = Tool.define("plan_exit", {
+   async execute(_params, ctx) {
+     const session = await Session.get(ctx.sessionID)
+     const plan = path.relative(Instance.worktree, Session.plan(session))
+-    const answers = await Question.ask({
+-      sessionID: ctx.sessionID,
+-      questions: [
+-        {
+-          question: `Plan at ${plan} is complete. Would you like to switch to the build agent and start implementing?`,
+-          header: "Build Agent",
+-          custom: false,
+-          options: [
+-            { label: "Yes", description: "Switch to build agent and start implementing the plan" },
+-            { label: "No", description: "Stay with plan agent to continue refining the plan" },
+-          ],
+-        },
+-      ],
+-      tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
+-    })
++    const answers = await Question.ask(
++      {
++        sessionID: ctx.sessionID,
++        questions: [
++          {
++            question: `Plan at ${plan} is complete. Would you like to switch to the build agent and start implementing?`,
++            header: "Build Agent",
++            custom: false,
++            options: [
++              { label: "Yes", description: "Switch to build agent and start implementing the plan" },
++              { label: "No", description: "Stay with plan agent to continue refining the plan" },
++            ],
++          },
++        ],
++        tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
++      },
++      ctx.abort,
++    )
+ 
+     const answer = answers[0]?.[0]
+     if (answer === "No") throw new Question.RejectedError()
+diff --git a/packages/opencode/src/tool/question.ts b/packages/opencode/src/tool/question.ts
+index a2887546d4..899e4c7171 100644
+--- a/packages/opencode/src/tool/question.ts
++++ b/packages/opencode/src/tool/question.ts
+@@ -9,11 +9,14 @@ export const QuestionTool = Tool.define("question", {
+     questions: z.array(Question.Info.omit({ custom: true })).describe("Questions to ask"),
+   }),
+   async execute(params, ctx) {
+-    const answers = await Question.ask({
+-      sessionID: ctx.sessionID,
+-      questions: params.questions,
+-      tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
+-    })
++    const answers = await Question.ask(
++      {
++        sessionID: ctx.sessionID,
++        questions: params.questions,
++        tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
++      },
++      ctx.abort,
++    )
+ 
+     function format(answer: Question.Answer | undefined) {
+       if (!answer?.length) return "Unanswered"
+diff --git a/packages/opencode/test/question/question.test.ts b/packages/opencode/test/question/question.test.ts
+index adfeda395a..79bb6e7a38 100644
+--- a/packages/opencode/test/question/question.test.ts
++++ b/packages/opencode/test/question/question.test.ts
+@@ -3,7 +3,9 @@ import { Question } from "../../src/question"
+ import { Instance } from "../../src/project/instance"
+ import { QuestionID } from "../../src/question/schema"
+ import { tmpdir } from "../fixture/fixture"
+-import { SessionID } from "../../src/session/schema"
++import { SessionID, MessageID } from "../../src/session/schema"
++import { QuestionTool } from "../../src/tool/question"
++import { GlobalBus } from "../../src/bus/global"
+ 
+ afterEach(async () => {
+   await Instance.disposeAll()
+@@ -72,6 +74,55 @@ test("ask - adds to pending list", async () => {
+   })
+ })
+ 
++test("AC-SCHED-023: cancelling a question tool removes its pending question", async () => {
++  await using tmp = await tmpdir({ git: true })
++  await Instance.provide({
++    directory: tmp.path,
++    fn: async () => {
++      const controller = new AbortController()
++      const sessionID = SessionID.make("ses_cancel_question")
++      const tool = await QuestionTool.init()
++      const execution = tool
++        .execute(
++          { questions: [{ question: "Continue?", header: "Action", options: [{ label: "Yes", description: "Continue" }] }] },
++          {
++            sessionID,
++            messageID: MessageID.ascending(),
++            callID: "question",
++            agent: "test",
++            abort: controller.signal,
++            messages: [],
++            metadata: () => {},
++            ask: async () => {},
++          },
++        )
++        .then(() => "answered", () => "cancelled")
++      const rejected: QuestionID[] = []
++      const onEvent = ({ payload }: { payload: { type: string; properties: unknown } }) => {
++        if (payload.type !== Question.Event.Rejected.type) return
++        const properties = Question.Event.Rejected.properties.parse(payload.properties)
++        if (properties.sessionID === sessionID) rejected.push(properties.requestID)
++      }
++      GlobalBus.on("event", onEvent)
++
++      try {
++        const pending = await Question.list()
++        expect(pending).toHaveLength(1)
++        controller.abort()
++        expect(await Promise.race([execution, Bun.sleep(1000).then(() => "still waiting")])).toBe("cancelled")
++        expect(await Question.list()).toEqual([])
++        expect(rejected).toEqual([pending[0].id])
++        await Question.reply({ requestID: pending[0].id, answers: [["Yes"]] })
++        expect(await execution).toBe("cancelled")
++      } finally {
++        GlobalBus.off("event", onEvent)
++        await rejectAll()
++        await execution
++      }
++    },
++  })
++})
++
+ // reply tests
+ 
+ test("reply - resolves the pending ask with answers", async () => {

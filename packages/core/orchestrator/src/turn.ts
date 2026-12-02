@@ -1,4 +1,5 @@
 import type { Connector } from "@agent/connector"
+import type { OwnedChildTurn } from "./types"
 
 export class TurnTimeoutError extends Error {
   constructor(message: string) {
@@ -23,6 +24,7 @@ export class TurnFailedError extends Error {
 
 export interface RunTurnOptions {
   timeoutMs: number
+  ownedTurn?: OwnedChildTurn
   signal?: AbortSignal
   model?: string
   /** Session workspace, forwarded to prompt (ACP agents spawn/cwd there). */
@@ -46,8 +48,8 @@ export interface RunTurnOptions {
  *   until StopReason — prompt resolution IS the terminal state. session.error
  *   fails the turn early.
  *
- * Timeout/abort both connector.cancel() the session before rejecting, so a
- * runaway child never outlives its governance window.
+ * Timeout and abort request cancellation. Owned scheduled children provide
+ * their exact-turn cancellation and retain their independent terminal proof.
  */
 export async function runTurn(
   connector: Connector,
@@ -55,7 +57,10 @@ export async function runTurn(
   text: string,
   opts: RunTurnOptions,
 ): Promise<void> {
-  if (opts.signal?.aborted) {
+  const ownedTurn = opts.ownedTurn
+  const stop = () => ownedTurn ? ownedTurn.stop() : connector.cancel(sessionId)
+  if (opts.signal?.aborted || (ownedTurn && opts.timeoutMs === 0)) {
+    await opts.ownedTurn?.stop().catch(() => {})
     throw new TurnCancelledError("turn aborted before start")
   }
 
@@ -111,21 +116,26 @@ export async function runTurn(
   })
 
   const timer = setTimeout(() => {
-    void connector.cancel(sessionId).catch(() => {})
+    void stop().catch(() => {})
     rejectOnce(new TurnTimeoutError(`turn timed out after ${opts.timeoutMs}ms`))
   }, opts.timeoutMs)
 
   const onAbort = () => {
-    void connector.cancel(sessionId).catch(() => {})
+    void stop().catch(() => {})
     rejectOnce(new TurnCancelledError("turn cancelled"))
   }
   opts.signal?.addEventListener("abort", onAbort)
 
   try {
+    if (ownedTurn && !ownedTurn.begin()) {
+      await ownedTurn.stop().catch(() => {})
+      throw new TurnCancelledError("turn aborted before submission")
+    }
     const prompted = connector.prompt(sessionId, text, {
       model: opts.model,
       directory: opts.directory,
       tools: opts.tools,
+      ...(ownedTurn && { messageID: ownedTurn.messageId, scheduled: true }),
     })
     if (waitsForIdle) {
       // Submission errors (4xx/5xx) are the only signal this promise carries.
@@ -134,7 +144,7 @@ export async function runTurn(
       })
     } else {
       prompted.then(resolveOnce, (err) => {
-        rejectOnce(new TurnFailedError(err instanceof Error ? err.message : String(err)))
+        rejectOnce(err instanceof TurnCancelledError ? err : new TurnFailedError(err instanceof Error ? err.message : String(err)))
       })
     }
     await outcome

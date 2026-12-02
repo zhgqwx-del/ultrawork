@@ -4,7 +4,8 @@
 // The conversations themselves live in their native stores (opencode session /
 // ACP session-store); this registry only carries Team metadata.
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { brandPaths, brandPathOverride } from "@agent/brand/node"
 
@@ -45,7 +46,13 @@ export function loadTeamSessions(): TeamSessionEntry[] {
 export function saveTeamSessions(sessions: TeamSessionEntry[]): void {
   const path = storePath()
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify({ version: 1, sessions } satisfies TeamSessionsFile, null, 2) + "\n")
+  const temporary = `${path}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temporary, JSON.stringify({ version: 1, sessions } satisfies TeamSessionsFile, null, 2) + "\n", { mode: 0o600 })
+    renameSync(temporary, path)
+  } finally {
+    rmSync(temporary, { force: true })
+  }
 }
 
 function sameWorkspace(a: string, b: string): boolean {

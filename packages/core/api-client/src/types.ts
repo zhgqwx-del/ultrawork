@@ -178,6 +178,7 @@ export interface MessageInfo {
     cache?: { read?: number; write?: number }
   }
   finish?: string
+  summary?: boolean
   // Set when the assistant turn ends in an error (e.g. provider APIError,
   // content moderation). The opencode wire carries this even though `finish`
   // stays undefined for errored turns — so error IS a terminal state. Shape is
@@ -523,6 +524,8 @@ export type PromptPartInput = TextPartInput | FilePartInput
 
 export interface PromptAsyncRequest {
   parts: PromptPartInput[]
+  /** Caller-supplied OpenCode message ID. Use an ascending ID for the session. */
+  messageID?: string
   agent?: string
   model?: ModelOverride
   /**

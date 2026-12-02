@@ -4,7 +4,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { useI18n } from "@/lib/i18n-context"
-import { AlertTriangle, Check, ChevronDown, Loader2, Plus, Scissors, Square, X } from "lucide-react"
+import { AlertTriangle, CalendarClock, Check, ChevronDown, Loader2, Plus, Scissors, Square, X } from "lucide-react"
 import { CommandSelector } from "./command-selector"
 import { FileIcon } from "@/components/ui/file-icon"
 import {
@@ -39,6 +39,7 @@ interface ChatInputProps {
   value: string
   onChange: (value: string) => void
   onSend: () => void
+  scheduleAction?: () => void
   attachments?: AttachmentSlot
   /** Turns the send button into a stop button while loading. Lives here (and
    *  not only in ExecutionStatus) because the input never moves: the in-flow
@@ -174,6 +175,7 @@ export function ChatInput({
   value,
   onChange,
   onSend,
+  scheduleAction,
   attachments,
   onStop,
   placeholder,
@@ -461,6 +463,14 @@ export function ChatInput({
           overflow: "auto",
         }}
       />
+
+      {scheduleAction && canSend && items.length === 0 && !isComposing && (
+        <button type="button" onClick={scheduleAction}
+          className="flex min-h-7 w-fit items-center gap-1.5 rounded-lg bg-[var(--color-accent)] px-2 text-xs font-medium text-[var(--color-fg)] transition-colors hover:text-[var(--color-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)]">
+          <CalendarClock className="size-3.5" />
+          {t("schedule.fromChat")}
+        </button>
+      )}
 
       {variant === "home" ? (
         /* Home variant: toolbar below with send button flush bottom-right */

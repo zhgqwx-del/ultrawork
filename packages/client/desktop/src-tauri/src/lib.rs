@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 mod background;
 mod brand;
+mod opencode_profile;
+mod scheduling_control;
 mod webview_runtime;
 pub use webview_runtime::ensure_webview_runtime;
 
@@ -176,6 +178,40 @@ fn await_boot_ports_ready(timeout: Duration) {
     let (lock, cvar) = &BOOT_PORTS_READY;
     let Ok(ready) = lock.lock() else { return };
     let _ = cvar.wait_timeout_while(ready, timeout, |ready| !*ready);
+}
+
+#[derive(Clone, Copy)]
+enum GatewayStartup {
+    Pending,
+    Ready(u16),
+    Failed,
+}
+
+static GATEWAY_STARTUP: (Mutex<GatewayStartup>, std::sync::Condvar) =
+    (Mutex::new(GatewayStartup::Pending), std::sync::Condvar::new());
+
+fn finish_gateway_startup(state: GatewayStartup) {
+    let (lock, cvar) = &GATEWAY_STARTUP;
+    if let Ok(mut startup) = lock.lock() {
+        *startup = state;
+        cvar.notify_all();
+    }
+}
+
+/// The sidebar can wait independently of the OpenCode-gated desktop startup.
+#[tauri::command]
+async fn wait_for_channel_gateway() -> Option<u16> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (lock, cvar) = &GATEWAY_STARTUP;
+        let startup = lock.lock().ok()?;
+        let (startup, _) = cvar
+            .wait_timeout_while(startup, BOOT_PORTS_WAIT, |state| matches!(state, GatewayStartup::Pending))
+            .ok()?;
+        match *startup {
+            GatewayStartup::Ready(port) => Some(port),
+            _ => None,
+        }
+    }).await.ok().flatten()
 }
 
 #[derive(Clone, Serialize)]
@@ -1022,6 +1058,7 @@ fn shutdown_sidecars() {
     let entries = {
         let _spawn = spawn_guard();
         SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        scheduling_control::clear();
         match SIDECAR_REGISTRY.lock() {
             Ok(mut reg) => std::mem::take(&mut *reg),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
@@ -1277,6 +1314,7 @@ fn runtime_parent_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)>
     std::env::vars_os().filter(|(key, value)| {
         let key = key.to_string_lossy();
         !BUILD_ONLY_ENV_KEYS.contains(&key.as_ref())
+            && key != scheduling_control::BOOTSTRAP_ENV
             && !(key == "CARGO_TARGET_DIR" && build_target.as_ref() == Some(value))
     }).collect()
 }
@@ -1642,7 +1680,6 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
     let max_wait = Duration::from_secs(15);
     let fixed = fixed_ports();
     let mut last_error = String::new();
-
     for attempt in 1..=MAX_START_ATTEMPTS {
         // Quitting mid-boot is reachable now that startup does not block the event
         // loop. Bail before spawning anything the shutdown pass can no longer see.
@@ -1683,15 +1720,45 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
         // the fork and the push, so every child we create is either in the set shutdown
         // drains, or refused before it exists. Re-check the barrier *inside* the lock —
         // the check above is only a cheap early-out, and shutdown may have started since.
+        let mut scheduler_control = if name == "acp-client" && health_auth.is_some() {
+            match scheduling_control::Bootstrap::new() {
+                Ok(bootstrap) => Some(bootstrap),
+                Err(error) => {
+                    eprintln!("[scheduler] {error}");
+                    None
+                }
+            }
+        } else { None };
+        let delivery = if matches!(name, "acp-client" | "channel-gateway") && health_auth.is_some() {
+            scheduling_control::delivery_control()
+        } else { None };
+        let control_frame = if let Some(bootstrap) = &scheduler_control {
+            Some(bootstrap.line_with_delivery(delivery))
+        } else if name == "channel-gateway" {
+            delivery.map(|token| scheduling_control::control_line(None, Some(token)))
+        } else { None };
         let child = {
             let _spawn = spawn_guard();
             if shutting_down() {
                 return Err(format!("{} not started: app is shutting down", name));
             }
             publish_sidecar_port(shell_host, name, port);
-            let child = spawn_sidecar(shell_host, name, &args_for(port), &env_for(port))?;
+            let mut env = env_for(port);
+            if control_frame.is_some() {
+                env.push((scheduling_control::BOOTSTRAP_ENV.into(), scheduling_control::BOOTSTRAP_MODE.into()));
+            }
+            let child = spawn_sidecar(shell_host, name, &args_for(port), &env)?;
             if let Ok(mut reg) = SIDECAR_REGISTRY.lock() {
                 reg.push(SidecarEntry { name, port, pid: Some(child.pid), identity: brand::process_identity(child.pid), child: Some(child.child.clone()), exited: Some(child.exited.clone()) });
+            }
+            if let Some(frame) = &control_frame {
+                let sent = child.child.lock().ok().and_then(|mut handle| {
+                    handle.as_mut().map(|process| process.write(frame).is_ok())
+                }).unwrap_or(false);
+                if !sent {
+                    eprintln!("[scheduler] Could not send scheduled control to the owned {name} child.");
+                    scheduler_control = None;
+                }
             }
             child
         };
@@ -1708,6 +1775,14 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
                     last_error = format!("{} health response belongs to another process on port {}", name, port);
                     if fixed { return Err(last_error); }
                     continue;
+                }
+                if let (Some(bootstrap), Some(auth)) = (scheduler_control, health_auth) {
+                    let _spawn = spawn_guard();
+                    if !shutting_down() {
+                        if let Err(error) = scheduling_control::publish(bootstrap, auth, port, child.pid, child.exited.clone()) {
+                            eprintln!("[scheduler] {error}");
+                        }
+                    }
                 }
                 println!("{} ready on port {} (pid {})", name, port, child.pid);
                 write_ports_json();
@@ -7281,12 +7356,15 @@ fn boot_sidecars(app: tauri::AppHandle) {
                 ]
             },
         ) {
+            finish_gateway_startup(GatewayStartup::Failed);
             eprintln!("Channel Gateway startup failed: {}", e);
             use tauri::Emitter;
             let _ = gw_handle.emit(
                 "sidecar-startup-failed",
                 serde_json::json!({ "name": "channel-gateway", "error": e }),
             );
+        } else {
+            finish_gateway_startup(GatewayStartup::Ready(sidecar_ports().gateway));
         }
     });
 
@@ -7330,7 +7408,7 @@ fn boot_sidecars(app: tauri::AppHandle) {
     let acp_auth_header = auth_header.clone();
     std::thread::spawn(move || {
         let acp_path = rich_path();
-        if let Err(e) = start_sidecar(
+        let started = start_sidecar(
             &acp_handle,
             "acp-client",
             ACP_PORT,
@@ -7351,7 +7429,9 @@ fn boot_sidecars(app: tauri::AppHandle) {
                     ("OPENCODE_BASE_URL".into(), acp_opencode_url.clone()),
                 ]
             },
-        ) {
+        );
+        scheduling_control::finish_startup();
+        if let Err(e) = started {
             eprintln!("ACP Client startup failed: {}", e);
             use tauri::Emitter;
             let _ = acp_handle.emit(
@@ -7428,6 +7508,11 @@ pub fn run() {
             get_sidecar_path,
             get_sidecar_credentials,
             get_sidecar_ports,
+            wait_for_channel_gateway,
+            opencode_profile::get_opencode_profile,
+            opencode_profile::save_opencode_profile,
+            opencode_profile::import_opencode_profile,
+            scheduling_control::scheduling_request,
             get_boot_status,
             get_startup_status,
             retry_startup,

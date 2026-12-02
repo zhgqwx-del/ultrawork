@@ -168,7 +168,8 @@ try {
   allPass = check("computed userSelect on <aside> == none", rowStyle.aside === "none", rowStyle.aside) && allPass
 
   // --- Search input opts back in (select-text) and is still drag-selectable ---
-  await page.locator('aside nav button').nth(1).click() // the search toggle
+  const searchToggle = page.locator("aside").getByRole("button", { name: "Search", exact: true })
+  await searchToggle.click()
   const search = page.locator('aside input[type="text"]')
   await search.waitFor({ state: "visible" })
   const searchStyle = await page.evaluate(() => {
@@ -193,7 +194,7 @@ try {
   // --- Rename input opts back in too (enter edit mode via the row's ⋯ menu) ---
   try {
     await page.locator('aside input[type="text"]').fill("") // clear the search so rows show
-    await page.locator('aside nav button').nth(1).click()   // close search
+    await searchToggle.click()
     const firstRow = page.locator("aside div.cursor-pointer").first()
     await firstRow.hover()
     await firstRow.locator('button[aria-label="Session options"]').click()
