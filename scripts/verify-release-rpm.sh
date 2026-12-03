@@ -15,10 +15,15 @@ docker run --rm --init -i \
   --mount "type=bind,source=$repo,target=/workspace,readonly" \
   --mount "type=bind,source=$artifact,target=/artifact,readonly" \
   --mount "type=bind,source=$bun_executable,target=/usr/local/bin/bun,readonly" \
-  --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT \
+  --env GITHUB_ACTIONS --env RUNNER_ENVIRONMENT --env ULTRAWORK_VERIFY_SCHEDULED_DESKTOP \
   --workdir /workspace registry.fedoraproject.org/fedora:44 /bin/bash -se <<'FEDORA'
 cat /etc/os-release
-dnf install -y --setopt=install_weak_deps=False dbus-daemon procps-ng shadow-utils sudo util-linux xorg-x11-server-Xvfb
+packages=(dbus-daemon procps-ng shadow-utils sudo util-linux xorg-x11-server-Xvfb)
+if [[ ${ULTRAWORK_VERIFY_SCHEDULED_DESKTOP:-} == 1 ]]; then
+  packages+=(openbox wmctrl xwininfo xprop python3-dbus python3-gobject-base xfce4-notifyd)
+fi
+dnf install -y --setopt=install_weak_deps=False "${packages[@]}"
+install -d -m 1777 /tmp/.X11-unix
 useradd --create-home --user-group rpmverify
 install -d -o rpmverify -g rpmverify -m 0700 /tmp/uw-rpm /tmp/uw-rpm/session
 cat >/etc/sudoers.d/uw-rpm-verification <<'SUDOERS'
@@ -27,6 +32,7 @@ SUDOERS
 chmod 0440 /etc/sudoers.d/uw-rpm-verification
 
 runuser -u rpmverify -- env RUNNER_TEMP=/tmp/uw-rpm XDG_RUNTIME_DIR=/tmp/uw-rpm/session \
+  ULTRAWORK_VERIFY_SCHEDULED_DESKTOP="${ULTRAWORK_VERIFY_SCHEDULED_DESKTOP:-}" \
   ULTRAWORK_VERIFY_LINUX_FORMAT=rpm /bin/bash -se <<'DESKTOP'
 set -euo pipefail
 display_file=$RUNNER_TEMP/x11-display
