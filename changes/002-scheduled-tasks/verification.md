@@ -464,6 +464,8 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 
 2026-12-02 PST。用验收提交 `118cd3ff` 和产品工件 `2b6fa51f` 复验 MyWork MSI。Windows Server 2022 runner 的 `msiexec` 安装约 3.6 秒，`C:\Program Files\MyWork\mywork.exe` 约 15 秒内启动四个侧车及调度服务，随后回收测试进程并卸载成功。此前两个 Windows runner 作业因超时未归档日志，仍无法定位旧超时具体阶段。 [通过作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006259472/job/143912089872) · [阶段诊断](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006259472/artifacts/15672371538)
 
+同一份 MyWork 工件在 `windows-latest` 的 Windows Server 2025 镜像也通过。安装、启动、回收和卸载的整个作业步骤约 23 秒，MSI 安装和卸载日志确认退出码 0。 [对照作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47009357849/job/143922881097) · [阶段诊断](https://github.com/zhgqwx-del/ultrawork/actions/runs/47009357849/artifacts/15673813766)
+
 候选 `2b6fa51f` 的两品牌 RPM 校验 SHA-256 后，在 Fedora 44 x64 容器中以 DNF 实际安装。应用以普通用户启动，四个侧车和调度服务均就绪。SIGTERM 退出回收侧车与登记，随后 DNF 卸载成功。 [双品牌 RPM 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006468269)
 
 原生桌面复验用同一归档的 Windows EXE 和 Linux DEB，调用系统窗口关闭，读取实际定时回合，并对通知和托盘动作独立取证。GitHub 的虚拟会话未覆盖设备休眠及其他桌面外壳的兼容性。

@@ -12,7 +12,7 @@ import { parseBrandIdentity } from "../packages/core/brand/src/index"
 import { parseRuntimeBrandContext } from "../packages/core/brand/src/node"
 import { packagedSidecarName } from "./brand-sidecars"
 import { verifyRpmInstall } from "./verify-release-rpm"
-import { createScheduledDesktopFixture } from "./verify-scheduled-desktop-fixture"
+import { createScheduledDesktopFixture, type ScheduledDesktopFixture, type ScheduledDesktopTask } from "./verify-scheduled-desktop-fixture"
 import { createLinuxDesktopDriver } from "./verify-scheduled-desktop-linux"
 import { assertWindowsInteractiveDesktop, verifyWindowsDesktop } from "./verify-scheduled-desktop-windows"
 
@@ -165,12 +165,22 @@ async function probeInstalledHost(executable: string, variant: string) {
   if (verifyDesktop && windows) await assertWindowsInteractiveDesktop()
   const desktop = verifyDesktop && !windows ? await createLinuxDesktopDriver(sandbox) : undefined
   const workspace = path.join(sandbox, "scheduled-workspace")
-  const fixture = verifyDesktop ? createScheduledDesktopFixture({
-    brandId: identity.brandId, dataRoot: path.join(env.XDG_DATA_HOME!, identity.namespace), workspace,
-  }) : undefined
-  if (fixture) {
-    mkdirSync(workspace)
-    Object.assign(env, fixture.env)
+  let fixture: ScheduledDesktopFixture | undefined
+  let task: ScheduledDesktopTask | undefined
+  try {
+    if (verifyDesktop) {
+      mkdirSync(workspace)
+      fixture = createScheduledDesktopFixture({
+        brandId: identity.brandId, identifier: identity.identifier,
+        dataRoot: path.join(env.XDG_DATA_HOME!, identity.namespace), workspace,
+      })
+      task = fixture.arm()
+      Object.assign(env, fixture.env)
+    }
+  } catch (error) {
+    fixture?.close()
+    await desktop?.close()
+    throw error
   }
   const child = spawn(executable, [], { cwd: sandbox, env, detached: !windows, stdio: ["ignore", "pipe", "pipe"] })
   let log = ""
@@ -181,10 +191,10 @@ async function probeInstalledHost(executable: string, variant: string) {
   const exited = () => child.exitCode !== null || child.signalCode !== null
   const ownedPids = new Set<number>()
   const pid = child.pid
-  assert(pid, "The installed executable did not start")
   let clean = false
 
   try {
+    assert(pid, "The installed executable did not start")
     await waitFor(`${variant} installed host readiness`, 120_000, async () => {
       assert(!exited(), `Installed host exited with ${child.exitCode ?? child.signalCode}`)
       const registry: Registry = readJson(registryFile)
@@ -253,8 +263,8 @@ async function probeInstalledHost(executable: string, variant: string) {
       assert.equal(forbidden.status, 403, "Shared Basic auth cannot read scheduled tasks")
     })
     console.log(`PASS ${variant}: installed ${identity.productName} launched all four sidecars and the scheduler`)
-    if (fixture && desktop) await desktop.verify(pid, fixture, identity.productName)
-    if (fixture && windows) await verifyWindowsDesktop(pid, fixture, identity.productName, identity.identifier)
+    if (fixture && task && desktop) await desktop.verify(pid, fixture, task, identity.productName)
+    if (fixture && task && windows) await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier)
     if (windows) run("taskkill.exe", ["/PID", String(pid), "/T", "/F"])
     else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
     await waitFor(`${variant} host and sidecar cleanup`, 15_000, () => {
@@ -273,8 +283,8 @@ async function probeInstalledHost(executable: string, variant: string) {
   } finally {
     fixture?.close()
     if (!clean) {
-      if (windows && !exited()) spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 })
-      if (!windows) {
+      if (pid && windows && !exited()) spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 })
+      if (pid && !windows) {
         try { process.kill(-pid, "SIGKILL") } catch { /* the test process group already exited */ }
       }
       child.stdout.destroy()

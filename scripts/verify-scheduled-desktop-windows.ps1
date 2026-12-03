@@ -86,7 +86,8 @@ switch ($Action) {
         $count = 0
         foreach ($toast in $toasts) {
             $xml = $toast.Content.GetXml()
-            if ($xml -match 'A scheduled task completed|定时任务已完成|定時任務已完成') { $count++ }
+            # Keep the script ASCII so inbox Windows PowerShell can parse it with any code page.
+            if ($xml -match 'A scheduled task completed|\u5b9a\u65f6\u4efb\u52a1\u5df2\u5b8c\u6210|\u5b9a\u6642\u4efb\u52d9\u5df2\u5b8c\u6210') { $count++ }
         }
         $count
     }

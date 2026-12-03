@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url"
 import type { createScheduledDesktopFixture } from "./verify-scheduled-desktop-fixture"
 
 type Fixture = ReturnType<typeof createScheduledDesktopFixture>
+type Task = ReturnType<Fixture["arm"]>
 const script = fileURLToPath(new URL("./verify-scheduled-desktop-windows.ps1", import.meta.url))
 
 async function windowsAction(action: string, flags: string[] = []): Promise<string> {
@@ -28,7 +29,7 @@ export async function assertWindowsInteractiveDesktop() {
   console.log(`Windows desktop preflight ${await windowsAction("desktop")}`)
 }
 
-export async function verifyWindowsDesktop(pid: number, fixture: Fixture, productName: string, identifier: string) {
+export async function verifyWindowsDesktop(pid: number, fixture: Fixture, task: Task, productName: string, identifier: string) {
   const app = ["-AppPid", String(pid)]
   const handle = await until("the visible installed app window", Date.now() + 35_000, async () => {
     const result = await windowsAction("window", app)
@@ -46,7 +47,6 @@ export async function verifyWindowsDesktop(pid: number, fixture: Fixture, produc
     console.error(error)
   }
 
-  const task = fixture.arm()
   await windowsAction("close", window)
   await until("the original native window to hide", Date.now() + 18_000, async () => {
     const state = await windowsAction("state", window)
@@ -55,6 +55,7 @@ export async function verifyWindowsDesktop(pid: number, fixture: Fixture, produc
   })
   const hiddenAt = Date.now()
   assert(hiddenAt < task.dueAt, "The window must hide before the planned deadline")
+  console.log(`PASS ${productName}: WM_CLOSE hid HWND ${handle}; task due at ${new Date(task.dueAt).toISOString()}`)
   await until("the scheduled run to complete", task.dueAt + 90_000, async () => {
     assert.equal(await windowsAction("state", window), "hidden", "Native app became visible before the run completed")
     return fixture.assertCompleted(task, hiddenAt) ? true : undefined

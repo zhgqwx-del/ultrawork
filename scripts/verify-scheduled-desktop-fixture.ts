@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { statSync } from "node:fs"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import { ScheduleStore, type ScheduledRun } from "../packages/agent/acp-client/src/scheduling/schedule-store"
@@ -7,8 +7,11 @@ import { brandModelFixture } from "./brand-model-fixture"
 
 export const scheduledCompletionBody = "A scheduled task completed. Open Scheduled Tasks to view the result."
 
-export function createScheduledDesktopFixture({ brandId, dataRoot, workspace }: {
+export interface ScheduledDesktopTask { id: string; dueAt: number }
+
+export function createScheduledDesktopFixture({ brandId, identifier, dataRoot, workspace }: {
   brandId: string
+  identifier: string
   dataRoot: string
   workspace: string
 }) {
@@ -33,14 +36,16 @@ export function createScheduledDesktopFixture({ brandId, dataRoot, workspace }: 
         } },
       }),
     } satisfies NodeJS.ProcessEnv,
-    arm() {
+    arm(): ScheduledDesktopTask {
       assert.equal(primaryRequests, 0, "The scheduled prompt must not run before the fixture is armed")
-      assert(statSync(databasePath).isFile(), "The packaged host must create the schedule ledger before arming the fixture")
+      assert(!existsSync(dataRoot), "The schedule fixture requires an unused app data root before native startup")
+      mkdirSync(join(dataRoot, "scheduling"), { recursive: true, mode: 0o700 })
+      writeFileSync(join(dataRoot, ".brand-identity.json"), JSON.stringify({ schemaVersion: 1, brandId, identifier }), { flag: "wx", mode: 0o600 })
       const now = Date.now()
-      const dueAt = Math.ceil((now + 20_000) / 60_000) * 60_000
+      const dueAt = Math.ceil((now + 110_000) / 60_000) * 60_000
       const [date, time] = new Date(dueAt).toISOString().split("T")
-      // Seed through the production store so this probe can concentrate on the native
-      // close, execution, notification and reopen path without an extra UI dependency.
+      // Seed the production ledger before boot so the native scheduler arms its
+      // idle timer from a persisted task. This probe does not exercise task creation.
       const store = new ScheduleStore(databasePath)
       try {
         const job = store.save({
@@ -54,7 +59,7 @@ export function createScheduledDesktopFixture({ brandId, dataRoot, workspace }: 
         store.close()
       }
     },
-    assertCompleted({ id, dueAt }: { id: string; dueAt: number }, hiddenAt: number): boolean {
+    assertCompleted({ id, dueAt }: ScheduledDesktopTask, hiddenAt: number): boolean {
       assert(hiddenAt < dueAt, "The native window must have hidden before the real minute became due")
       assert.deepEqual(model.failures, [], "Deterministic model rejected a request")
       using db = new Database(databasePath, { readonly: true })

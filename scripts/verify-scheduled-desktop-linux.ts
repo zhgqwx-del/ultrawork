@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { existsSync, readFileSync, readlinkSync } from "node:fs"
 import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { scheduledCompletionBody, type ScheduledDesktopFixture } from "./verify-scheduled-desktop-fixture"
+import { scheduledCompletionBody, type ScheduledDesktopFixture, type ScheduledDesktopTask } from "./verify-scheduled-desktop-fixture"
 
 const observerPath = fileURLToPath(new URL("./verify-scheduled-linux-dbus.py", import.meta.url))
 
@@ -31,21 +31,27 @@ async function waitFor<T>(label: string, timeout: number, observe: () => T | und
   throw new Error(`Timed out waiting for ${label}${problem ? `: ${String(problem)}` : ""}`, { cause: problem })
 }
 
-function visibleWindow(pid: number): string | undefined {
+function visibleWindow(pid: number, productName: string): string | undefined {
   for (const entry of command("wmctrl", ["-lp"]).split("\n")) {
-    const [id, , owner] = entry.trim().split(/\s+/, 3)
-    if (Number(owner) === pid && mapState(id) === "IsViewable") return id
+    const fields = /^(0x[\da-f]+)\s+-?\d+\s+(\d+)\s+\S+\s+(.+)$/i.exec(entry.trim())
+    if (!fields) continue
+    const [, id, owner, title] = fields
+    if (Number(owner) === pid && title === productName && mapState(id) === "isviewable") return id
   }
 }
 
 function mapState(window: string) {
   const state = /Map State:\s*(\w+)/.exec(command("xwininfo", ["-id", window]))?.[1]
   assert(state, `X11 could not determine visibility for ${window}`)
-  return state
+  return state.toLowerCase()
+}
+
+function activeWindow(): string | undefined {
+  return /window id # (0x[0-9a-f]+)/i.exec(command("xprop", ["-root", "_NET_ACTIVE_WINDOW"]))?.[1]
 }
 
 function isActiveWindow(window: string): boolean {
-  const active = /window id # (0x[0-9a-f]+)/i.exec(command("xprop", ["-root", "_NET_ACTIVE_WINDOW"]))?.[1]
+  const active = activeWindow()
   return active !== undefined && Number(active) === Number(window)
 }
 
@@ -107,26 +113,30 @@ export async function createLinuxDesktopDriver(sandbox: string) {
     }
 
     return {
-      async verify(pid: number, fixture: ScheduledDesktopFixture, productName: string) {
+      async verify(pid: number, fixture: ScheduledDesktopFixture, armed: ScheduledDesktopTask, productName: string) {
         try {
-          const window = await waitFor("the installed process's real X11 window", 30_000, () => visibleWindow(pid))
+          const window = await waitFor(`the installed process's real ${productName} window`, 30_000,
+            () => visibleWindow(pid, productName))
           const label = `Open ${productName}`
           const item = await waitFor("the installed process's exported tray menu", 25_000,
             () => desktopBus<{ id: number; path: string; pid: number }>("find-menu", String(pid), label))
-          command("wmctrl", ["-ia", window])
+          command("wmctrl", ["-i", "-a", window])
           await waitFor("activation of the installed process's window", 5_000, () => isActiveWindow(window) ? true : undefined)
-          const armed = fixture.arm()
-          command("wmctrl", ["-ic", window])
+          console.log(`PASS ${productName}: native X11 window ${window} is visible and active; tray menu item ${item.id} exists`)
+          command("wmctrl", ["-i", "-c", window])
           await waitFor("the window manager close to hide the original window", 10_000, () => {
-            if (mapState(window) === "IsUnMapped" && !isActiveWindow(window)) return true
+            const state = mapState(window)
+            // An unmapped X11 window cannot receive input. The EWMH property on
+            // the root can still name the most recently active window.
+            assert.equal(state, "isunmapped", `X11 window ${window} map state ${state}, _NET_ACTIVE_WINDOW ${activeWindow() ?? "unset"}`)
+            return true
           })
           const hiddenAt = Date.now()
           assert(hiddenAt < armed.dueAt, "The real X11 window must hide before the task becomes due")
           console.log(`PASS ${productName}: X11 close hid ${window}; task due at ${new Date(armed.dueAt).toISOString()}`)
 
           function stillHidden() {
-            assert.equal(mapState(window), "IsUnMapped", "The original native window must stay hidden")
-            assert(!isActiveWindow(window), "The native window unexpectedly regained focus")
+            assert.equal(mapState(window), "isunmapped", "The original native window must stay hidden")
             process.kill(pid, 0)
           }
           for (;;) {
@@ -169,7 +179,7 @@ export async function createLinuxDesktopDriver(sandbox: string) {
             const click = desktopBus<typeof item>("click-menu", String(pid), label)
             assert.deepEqual(click, item, "The same installed process must own the clicked tray menu item")
             await waitFor("tray activation to reopen and focus the original native window", 12_000, () => {
-              if (mapState(window) === "IsViewable" && isActiveWindow(window)) return true
+              if (mapState(window) === "isviewable" && isActiveWindow(window)) return true
             })
             assert(fixture.assertCompleted(armed, hiddenAt))
             console.log(`PASS ${productName}: clicking the real tray menu over D-Bus reopened ${window}`)
