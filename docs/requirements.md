@@ -228,6 +228,10 @@ Monorepo 结构：
 - [x] 品牌数据、sidecar/MCP/agent 上下文隔离，同品牌数据租约互斥与启动阻断。
 - 默认 macOS ARM64 与 MyWork Universal DMG 已按中文进程路径、JSONC 配置重启归一及 delegate 动态路由修复源码重建；包内 ad-hoc 签名、中文/空格客户路径搬迁、C locale/中文 HOME 原生双宿主 **9 项**及最新 Universal 包内真实 OpenCode/Agent/Team/Pipeline 工具循环 **12 项**通过。Rust **185** 项、delegate **33** 项、品牌 integration **3** 项、完整工作区 test **13 个任务**及 9 包 typecheck 通过；Chrome/WebKit 各 **30** 个品牌场景及主要业务页回归通过。Windows/Linux 原生构建安装、Intel Mac 运行、跨版本升级卸载、正式签名/公证与系统权限仍待验收，详见 [testing §16](./testing.md#16-独立品牌发行版的验证adr-075)。
 
+### 桌面定时任务（v0.3.16）
+
+- [x] Ultrawork 和 MyWork 支持在应用驻留时按一次、每日或指定星期执行文本任务，复用普通聊天的工作区、Agent 或 Team、配置和权限。从运行历史打开原会话处理授权或追问。 [范围与验收](../changes/002-scheduled-tasks/change.md)
+
 ## Phase 1 未实现功能（规划中）
 
 - [ ] 引导流程（首次安装用户名/工作场景/工作目录预设）
@@ -235,7 +239,6 @@ Monorepo 结构：
 - [ ] 输入框推荐提示语轮播
 - [ ] Plugins 面板
 - [ ] 搜索（会话搜索）
-- [ ] 定时任务（已隐藏，依赖 Proactive Cron 服务）
 - [ ] 定制面板（Personal 个性化/记忆/Agent.md）
 - [ ] 收藏/重命名功能
 - [ ] Settings 隐私/能力配置页

@@ -482,3 +482,9 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 - `4f747a3f` 的三平台 CI 16/16 通过。其与产品工件 `2b6fa51f` 的差异限于 CI、验收脚本、记录和测试夹具。 [三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47084063972)
 
 托管桌面证据覆盖 Windows Server Explorer 和 Linux X11。Windows/Linux 设备级休眠与唤醒、目标客户端桌面外壳和真实客户策略需对应环境。本轮实测 macOS 设备休眠沿用上文隔离调试包证据。
+
+## v0.3.16 发行决定
+
+2026-12-03 PST，用户确认暂时没有 Windows/Linux 真机或虚拟机。AC-SCHED-003／008 的 Windows/Linux 设备级睡眠和唤醒保留为延期验收项，本次按已取得的安装、后台调度、通知及托盘证据发行。补验使用支持真实睡眠的系统，分别核对窗口内到期任务只补跑一次、超窗任务只记错过。Windows Server 2022 的托盘证据仍按上文保留。
+
+已刷新 `origin/main` 并确认基线为 `ff18524ce5d14425002460153ae63b04f1f6ba69`。发行前已验候选 `331c6e64` 三平台 CI 16/16 通过。`v0.3.16` 准备提交同步版本、发行说明及状态记录，应用行为沿用已验候选。正式 tag 的构建、签名和发布以该 tag 的作业为准。 [候选 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47088644568)

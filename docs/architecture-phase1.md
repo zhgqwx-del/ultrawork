@@ -18,6 +18,7 @@
 > | @agent/connector | ✅ 已实现（阶段2，2026-06-11） | 控制+事件统一层：Desktop/Gateway 全部后端调用经 connector（OpenCodeBackend 包装 api-client + 统一 SSE transport；ACPBackend 收编 :4099 客户端）；会话↔agent 绑定 sidecar 持久化 + hydration；capabilities 声明门控（ADR-030） |
 > | @agent/orchestrator | ✅ 阶段3 全量已实现（2026-06-12，含 017 Team 页） | 编排层（ADR-031）：spawn/await/steer/cancel 原语 + 治理护栏（maxConcurrent/maxDepth=1/超时/子会话 tools deny）+ DAG 调度（Pipeline/Fan-out 同一执行器，按步 worktree 隔离）+ agent 驱动 delegate（`delegate-mcp` stdio shim → 阻塞 `POST /orchestration/delegate` 回 D-2 契约；ACP per-session / opencode 全局双注入）+ QueueOwner 实现；宿主在 ACP sidecar :4099（`/orchestration/*` HTTP+SSE），Desktop 编排面已统一进主聊天流（018：Home segmented「单 Agent | Team 协作」出生锁定 → Team 会话进侧栏混排+徽标〔TeamSessionsProvider 注册表驱动〕→ Session 页合流〔TeamHeader 成员条 + opencode 每轮 system+task deny / ACP `_meta.systemPrompt` 注入平移〕；Leader = ROOT 会话〔A-4〕自动标题生效，存量挂父会话侧栏补显；`/orchestration` 回归纯流水线页）+ 主对话 delegate 卡片/dock；普通会话物理隔离（非 Leader opencode prompt 恒 deny `orchestrator_*`），「编排模式」开关已移除 |
 > | @agent/ui | 🔲 规划中 | 组件直接在 desktop/src/components 中，未抽为独立包 |
+> | 桌面定时任务 | ✅ 已实现（v0.3.16） | ACP sidecar 托管调度与 SQLite 账本，通过普通聊天路径运行 OpenCode、外部 ACP 或 Team，桌面宿主管理后台驻留和系统通知。 [设计与验收](../changes/002-scheduled-tasks/change.md) |
 > | @agent/workspace | 🔲 规划中 | 工作区切换已用 `x-opencode-directory` header 实现，但 ~/.ultrawork/ 目录管理未实现 |
 > | @agent/notifier | 🔲 规划中 | |
 > | @agent/proactive-heartbeat | 🔲 规划中 | |
@@ -71,7 +72,8 @@ A desktop-grade AI agent built on top of OpenCode's server capabilities. Phase 1
 - **Knowledge Base**: ✅ Local folder RAG + third-party (IMA) sources via Knowledge Sidecar, exposed to the Agent over MCP (ADR-026)
 - **Local/Remote Mode Operation**: ✅ (local) / 🔲 (remote) OpenCode running as sidecar (Desktop) or remote server (Channels)
 - **Agent Workspace**: 🔲 Persistent identity, personality, and memory across sessions
-- **Proactive Services**: 🔲 Background heartbeat monitoring and scheduled LLM tasks
+- **Desktop Scheduled Tasks**: ✅ Local text schedules hosted in the ACP sidecar, using the regular chat backends
+- **Proactive Services**: 🔲 Standalone Heartbeat and Cron services
 
 Core strategy: use OpenCode as a **headless server** (compiled binary, spawned as sidecar or deployed remotely), and build the desktop client, channel gateway, and proactive services independently.
 
