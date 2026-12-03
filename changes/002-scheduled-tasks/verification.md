@@ -473,3 +473,12 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 - Linux 两品牌 DEB 在 GitHub Ubuntu 的 Xvfb、Openbox 及 Xfce 通知环境通过。关闭前记录原窗口 XID，确认窗口隐藏后才到计划时刻。实际 OpenCode 回合各提交一次且完成一次，`xfce4-notifyd` 确认收到完成通知。调用应用注册的原生托盘菜单后，同一 XID 重新显示并获得焦点。退出后四个侧车及运行登记均完成清理。 [双品牌桌面作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037200775)
 - Windows 两品牌 NSIS 在 Server 2022 同会话 Explorer 下实际启动。`WM_CLOSE` 隐藏原 HWND，应用在任务完成后仍隐藏。每品牌恰有一次实际 OpenCode 提交和完成记录，Windows Action Center 各收到对应应用标识的完成通知。当前探针未在任务栏或溢出菜单中识别到品牌托盘图标，原窗口唤回待复验。 [Ultrawork 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037195540/job/144016253764) · [MyWork 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037195540/job/144016254056)
 - 同一验收提交 `8bc142ab` 三平台 16 个 CI 作业全部通过。Ubuntu Node 在首次依赖安装超时后以同一提交单独重跑通过。 [三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037177417)
+
+2026-12-03 PST，使用同一组 `2b6fa51f` 产品工件继续核对。
+
+- Windows Server 2025 的两品牌 NSIS 桌面场景全部通过。`WM_CLOSE` 隐藏原 HWND，计划各执行一次，Action Center 收到完成通知。从 Explorer 的隐藏图标区点击真实品牌图标后，同一个 HWND 恢复显示。随后清理测试进程树并卸载。验收脚本为 `431fc3bb`。 [双品牌 Windows 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47083839223)
+- Fedora 44 两品牌 RPM 的安装、桌面和卸载场景全部通过。Openbox 隐藏窗口后各执行一次。Xfce Notify Daemon 0.9.7 回执确认完成通知，从实际注册的原生托盘菜单唤回相同窗口。退出回收四个侧车和运行登记，随后 DNF 卸载成功。验收脚本为 `4f747a3f`。 [双品牌 Fedora 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47084078394)
+- Server 2022 再用新探针复验。两品牌仍通过关窗后单次执行和通知。探针取得 Explorer 任务栏窗口，但 UI Automation 没有返回任务栏按钮，无法确认托盘图标与唤回。该环境的唤回测试保持待验。 [Server 2022 对照](https://github.com/zhgqwx-del/ultrawork/actions/runs/47084813275)
+- `4f747a3f` 的三平台 CI 16/16 通过。其与产品工件 `2b6fa51f` 的差异限于 CI、验收脚本、记录和测试夹具。 [三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47084063972)
+
+托管桌面证据覆盖 Windows Server Explorer 和 Linux X11。Windows/Linux 设备级休眠与唤醒、目标客户端桌面外壳和真实客户策略需对应环境。本轮实测 macOS 设备休眠沿用上文隔离调试包证据。
