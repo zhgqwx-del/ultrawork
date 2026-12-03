@@ -17,6 +17,14 @@ export class ChannelManager {
   private configs = new Map<string, ChannelConfig>();
   private onMessage: (msg: IncomingMessage) => void = () => {};
 
+  constructor(private readonly observeTarget?: (config: ChannelConfig, message: IncomingMessage) => void) {}
+
+  async sendToChannel(id: string, chatId: string, text: string): Promise<void> {
+    const adapter = this.adapters.get(id);
+    if (!adapter || adapter.getStatus().state !== "connected") throw new Error("Scheduled delivery channel unavailable");
+    await adapter.sendMessage(chatId, text);
+  }
+
   /** Register an adapter factory for a channel type */
   registerFactory(type: string, factory: AdapterFactory): void {
     this.factories.set(type, factory);
@@ -140,6 +148,9 @@ export class ChannelManager {
       );
       return null;
     }
-    return factory(config, (msg) => this.onMessage(msg));
+    return factory(config, (msg) => {
+      try { this.observeTarget?.(config, msg); } catch { /* Keep normal inbound messaging available. */ }
+      this.onMessage(msg);
+    });
   }
 }

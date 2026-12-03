@@ -4,12 +4,14 @@
 import { Hono } from "hono"
 import { streamSSE } from "hono/streaming"
 import {
+  DelegateInteractionUnavailableError,
   DelegateRequestError,
   GovernanceError,
   RecipeValidationError,
   RunNotCancellableError,
   RunNotFoundError,
   type DelegateManager,
+  type DelegateInteractionReply,
   type DelegateRequest,
   type Orchestrator,
   type PipelineRecipe,
@@ -122,13 +124,25 @@ export function orchestrationRoutes(
 
   app.get("/orchestration/delegates", (c) => c.json({ delegates: delegates.list() }))
 
+  app.post("/orchestration/delegates/:id/interaction", async (c) => {
+    const body = await c.req.json<unknown>().catch(() => null)
+    if (!isDelegateInteractionReply(body)) return c.json({ error: "Invalid delegate interaction reply" }, 400)
+    try {
+      await delegates.replyInteraction(c.req.param("id"), body)
+      return c.json({ ok: true })
+    } catch (err) {
+      if (err instanceof DelegateInteractionUnavailableError) return c.json({ error: err.message }, 409)
+      return c.json({ error: errMsg(err) }, 502)
+    }
+  })
+
   // Global delegate stream for the DelegateDock. Snapshot-first like the
   // per-run stream so nothing emitted between fetch and subscribe is lost.
   app.get("/orchestration/delegates/events", (c) =>
     streamSSE(c, async (stream) => {
-      await stream.writeSSE({
-        data: JSON.stringify({ type: "delegate.snapshot", properties: { delegates: delegates.list() } }),
-      })
+      const snapshot = stream.writeSSE({ data: JSON.stringify(delegates.snapshot()) })
+      // Subscribe without awaiting the first write. A request can be answered
+      // while the client is still reading that snapshot.
       const unsubscribe = delegates.subscribe((event) => {
         void stream.writeSSE({ data: JSON.stringify(event) })
       })
@@ -139,7 +153,7 @@ export function orchestrationRoutes(
         clearInterval(heartbeat)
         unsubscribe()
       })
-      await new Promise<void>((resolve) => stream.onAbort(resolve))
+      await Promise.all([snapshot, new Promise<void>((resolve) => stream.onAbort(resolve))])
     }),
   )
 
@@ -154,6 +168,17 @@ export function orchestrationRoutes(
   })
 
   return app
+}
+
+function isDelegateInteractionReply(value: unknown): value is DelegateInteractionReply {
+  if (!value || typeof value !== "object") return false
+  const { kind, ownerSessionId, sessionId, workspace, requestId, reply, answers } = value as Record<string, unknown>
+  if (typeof sessionId !== "string" || !sessionId || typeof workspace !== "string" || !workspace ||
+      typeof requestId !== "string" || !requestId ||
+      (ownerSessionId !== undefined && typeof ownerSessionId !== "string")) return false
+  if (kind === "permission") return reply === "once" || reply === "always" || reply === "reject"
+  return kind === "question" && (answers === undefined || (Array.isArray(answers) &&
+    answers.every((row) => Array.isArray(row) && row.every((answer) => typeof answer === "string"))))
 }
 
 function errMsg(err: unknown): string {

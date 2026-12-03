@@ -1,16 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest"
 import { render, act } from "@testing-library/react"
 
-// The gateway is spawned in a non-blocking background thread AFTER the renderer gate
-// opens, so this provider's first /channel/sessions fetch reliably loses the race and
-// fails once at cold boot. This drives the REAL provider through its tick loop under a
-// virtual clock to prove the retry actually fires ~1s after the first failure (not a
-// full 30s poll later), doubles on a second failure, then settles to the 30s steady
-// poll after success — the end-to-end behavior behind the "badge appears in 1–3s" fix.
-// (Deterministic vitest fake timers, not rAF: no headless hang.)
+const { invoke, isNativeDesktop } = vi.hoisted(() => ({ invoke: vi.fn(), isNativeDesktop: vi.fn() }))
 
 vi.mock("@/lib/sidecar-ports", () => ({ gatewayBaseUrl: () => "/channel" }))
 vi.mock("@/lib/sidecar-auth", () => ({ sidecarAuthHeaders: () => ({}) }))
+vi.mock("@/lib/desktop-runtime", () => ({ isNativeDesktop }))
+vi.mock("@tauri-apps/api/core", () => ({ invoke }))
 
 import { ChannelSessionsProvider } from "@/lib/channel-sessions-context"
 
@@ -20,6 +16,8 @@ describe("ChannelSessionsProvider retry cadence (integration)", () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.spyOn(console, "warn").mockImplementation(() => {})
+    isNativeDesktop.mockReset().mockReturnValue(false)
+    invoke.mockReset()
   })
   afterEach(() => {
     vi.useRealTimers()
@@ -30,12 +28,39 @@ describe("ChannelSessionsProvider retry cadence (integration)", () => {
   // advance virtual time inside act() so React state updates from the tick don't warn
   const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)))
 
+  it("waits for native Gateway readiness before making the first proxied request", async () => {
+    let ready!: (port: number) => void
+    isNativeDesktop.mockReturnValue(true)
+    invoke.mockReturnValue(new Promise<number>((resolve) => { ready = resolve }))
+    const fetchMock = vi.fn().mockResolvedValue(okEmpty)
+    vi.stubGlobal("fetch", fetchMock)
+
+    render(<ChannelSessionsProvider><div /></ChannelSessionsProvider>)
+    await advance(3000)
+    expect(invoke).toHaveBeenCalledWith("wait_for_channel_gateway")
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    await act(async () => ready(4097))
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/channel/sessions", expect.anything())
+  })
+
+  it("leaves the channel registry empty if native Gateway startup fails", async () => {
+    isNativeDesktop.mockReturnValue(true)
+    invoke.mockResolvedValue(null)
+    const fetchMock = vi.fn()
+    vi.stubGlobal("fetch", fetchMock)
+
+    render(<ChannelSessionsProvider><div /></ChannelSessionsProvider>)
+    await advance(60_000)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it("retries ~1s after first failure, ~2s after second, then steady 30s on success", async () => {
     const fetchMock = vi
       .fn()
-      .mockRejectedValueOnce(new Error("ECONNREFUSED")) // boot: gateway not listening yet
-      .mockRejectedValueOnce(new Error("ECONNREFUSED")) // still coming up
-      .mockResolvedValue(okEmpty) // gateway ready
+      .mockRejectedValueOnce(new Error("ECONNREFUSED"))
+      .mockRejectedValueOnce(new Error("ECONNREFUSED"))
+      .mockResolvedValue(okEmpty)
     vi.stubGlobal("fetch", fetchMock)
 
     render(

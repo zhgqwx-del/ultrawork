@@ -488,7 +488,7 @@ export function createXxxQRProvider(): QRProvider {
 | 用户填到一半的表单 | ❌ 用户得重来 | 必须提升，或别让它 re-parent |
 
 实例（都是真踩过的）：
-- `useDelegateRows`（Session 级）—— delegate SSE 的 snapshot **只重放 delegates，不重放待答权限**（gotchas §9）。状态放 `DelegateDock` 里时，全屏预览一切换，子 agent 的权限请求就永久消失、阻塞到超时。
+- `useDelegateRows`（Session 级）—— `delegate.snapshot` 恢复活动委派和仍待答的子会话交互（gotchas §9）。全屏预览切换时，Session 保持订阅，`DelegateDock` 重新读取同一组请求。
 - `useSessionArtifacts` / `useArtifactUnread`（Session 级）—— 侧栏关闭时面板根本没挂载，但徽标和预览导航仍需要产物。
 - 反例：`QuestionDock` 的答题进度仍在组件内 —— 所以设计上**不让它 re-parent**（全屏态它留在原处）。
 

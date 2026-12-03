@@ -8,8 +8,10 @@
 // Gateway unreachable (not running, or no channels configured at all) degrades to
 // an empty registry — every consumer must keep working badge-less.
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react"
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { invoke } from "@tauri-apps/api/core"
 import type { ChannelSessionEntry, ChannelSessionsResponse } from "@agent/api-client"
+import { isNativeDesktop } from "./desktop-runtime"
 import { gatewayBaseUrl } from "./sidecar-ports"
 import { sidecarAuthHeaders } from "./sidecar-auth"
 
@@ -21,28 +23,23 @@ export type { ChannelSessionEntry }
  *  global SSE and is already live; this only backfills the badge. */
 const POLL_MS = 30_000
 
-/** First retry after a failure. The gateway is spawned in a non-blocking background
- *  thread AFTER the renderer gate opens (opencode-gated, not gateway-gated), so at
- *  cold boot this provider's first fetch reliably beats the gateway to `listen()` and
- *  gets ECONNREFUSED. Retrying from 1s (not straight to 30s) means a gateway that is
- *  merely still starting is picked up within a second or two, so IM badges appear
- *  promptly instead of after a full poll interval. */
-const BOOT_RETRY_MS = 1_000
+/** First retry after an HTTP failure. */
+const FIRST_RETRY_MS = 1_000
 
 /** Back off when the gateway is unreachable. Most users configure no IM channel at
  *  all, and the provider is mounted app-wide — without this it would hammer a dead
  *  port for the entire life of the app. The retry delay grows geometrically from
- *  BOOT_RETRY_MS and is capped here, so a genuinely-absent gateway still settles to a
+ *  FIRST_RETRY_MS and is capped here, so an unreachable gateway settles to a
  *  slow poll after a handful of cheap early retries. Resets on any success. */
 const MAX_BACKOFF_MS = 5 * 60_000
 
 /** Next poll delay given the count of consecutive failures. No failures → steady
- *  {@link POLL_MS}. Otherwise a geometric retry from {@link BOOT_RETRY_MS}
+ *  {@link POLL_MS}. Otherwise a geometric retry from {@link FIRST_RETRY_MS}
  *  (1s, 2s, 4s…) capped at {@link MAX_BACKOFF_MS}. Extracted (and exported) so the
  *  cadence can be locked deterministically without driving the async timer loop. */
 export function nextChannelPollDelay(failures: number): number {
   if (failures <= 0) return POLL_MS
-  return Math.min(BOOT_RETRY_MS * 2 ** (failures - 1), MAX_BACKOFF_MS)
+  return Math.min(FIRST_RETRY_MS * 2 ** (failures - 1), MAX_BACKOFF_MS)
 }
 
 interface ChannelSessionsValue {
@@ -53,12 +50,12 @@ interface ChannelSessionsValue {
 
 const ChannelSessionsContext = createContext<ChannelSessionsValue | null>(null)
 
-async function fetchChannelSessions(): Promise<ChannelSessionEntry[]> {
+async function fetchChannelSessions(port?: number): Promise<ChannelSessionEntry[]> {
   // gatewayBaseUrl() ALREADY ends in /channel ("/channel" under the dev proxy,
   // "http://localhost:<port>/channel" in prod), so the path appended here must not
   // repeat it — `${base}/channel/sessions` resolves to /channel/channel/sessions
   // and 404s. Same convention as use-channels.ts, where listing is gatewayFetch("").
-  const resp = await fetch(`${gatewayBaseUrl()}/sessions`, {
+  const resp = await fetch(`${gatewayBaseUrl(port)}/sessions`, {
     headers: { ...sidecarAuthHeaders() },
   })
   if (!resp.ok) throw new Error(`Gateway ${resp.status}`)
@@ -67,15 +64,18 @@ async function fetchChannelSessions(): Promise<ChannelSessionEntry[]> {
 }
 
 export function ChannelSessionsProvider({ children }: { children: React.ReactNode }) {
+  const native = isNativeDesktop()
+  const nativePort = useRef<number | undefined>(undefined)
   const [entries, setEntries] = useState<ChannelSessionEntry[]>([])
 
   const refresh = useCallback(async () => {
+    if (native && nativePort.current === undefined) return
     try {
-      setEntries(await fetchChannelSessions())
+      setEntries(await fetchChannelSessions(nativePort.current))
     } catch {
       // gateway down / no channels — keep whatever we have
     }
-  }, [])
+  }, [native])
 
   useEffect(() => {
     let cancelled = false
@@ -85,7 +85,7 @@ export function ChannelSessionsProvider({ children }: { children: React.ReactNod
     let warned = false
     const tick = async () => {
       try {
-        const list = await fetchChannelSessions()
+        const list = await fetchChannelSessions(nativePort.current)
         if (cancelled) return
         setEntries(list)
         failures = 0
@@ -103,12 +103,22 @@ export function ChannelSessionsProvider({ children }: { children: React.ReactNod
       timer = setTimeout(tick, nextChannelPollDelay(failures))
     }
 
-    void tick()
+    const start = async () => {
+      // Native renders as soon as OpenCode is ready. Wait on the host's separate
+      // Gateway health check so the first HTTP request can reach its listener.
+      if (native) {
+        const port = await invoke<number | null>("wait_for_channel_gateway").catch(() => null)
+        if (cancelled || typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535) return
+        nativePort.current = port
+      }
+      await tick()
+    }
+    void start()
     return () => {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [])
+  }, [native])
 
   const bySessionId = useMemo(
     () => new Map(entries.map((e) => [e.sessionId, e])),

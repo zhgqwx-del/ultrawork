@@ -19,6 +19,10 @@ import type { Attachment } from "@/lib/attachments"
 // ---------------------------------------------------------------------------------
 const createSession = vi.fn(async () => ({ id: "new-session", directory: "/ws" }))
 const promptSpy = vi.fn(async () => {})
+const { observeScheduleSource, openScheduleOnSend, openScheduleSuggestion, maybeOfferFreeTrial } = vi.hoisted(() => ({
+  observeScheduleSource: vi.fn(), openScheduleOnSend: vi.fn(), openScheduleSuggestion: vi.fn(),
+  maybeOfferFreeTrial: vi.fn(async () => false),
+}))
 let agents: { id: string; name: string }[] = []
 let acpAvailable = false
 /** What the (otherwise real) attachment pipeline yields at send time. */
@@ -27,7 +31,7 @@ let materializeResult: { attachments: unknown[]; noteText: string } = { attachme
 vi.mock("@/lib/sessions-context", () => ({ useSessionsContext: () => ({ createSession }) }))
 vi.mock("@/lib/sse-context", () => ({ useConnector: () => ({ prompt: promptSpy, capabilitiesOf: () => ({ model: true }) }) }))
 vi.mock("@/lib/model-context", () => ({
-  useModel: () => ({ currentModel: "openai/gpt-5", getCurrentModel: () => "openai/gpt-5", setModel: vi.fn(), maybeOfferFreeTrial: vi.fn(async () => false) }),
+  useModel: () => ({ currentModel: "openai/gpt-5", getCurrentModel: () => "openai/gpt-5", setModel: vi.fn(), maybeOfferFreeTrial }),
 }))
 vi.mock("@/lib/agent-context", () => ({
   useAgents: () => ({ agents, acpAvailable, bindSessionAgent: vi.fn() }),
@@ -35,6 +39,15 @@ vi.mock("@/lib/agent-context", () => ({
 vi.mock("@/lib/use-api", () => ({ useApi: () => ({}) }))
 vi.mock("@/lib/team-sessions-context", () => ({ useTeamSessions: () => ({ addEntry: vi.fn() }) }))
 vi.mock("@/lib/workspace-context", () => ({ useWorkspace: () => ({ workspacePath: "/ws" }) }))
+vi.mock("@/lib/use-chat-schedule", () => ({
+  useChatSchedule: (source: { available: boolean }) => {
+    observeScheduleSource(source)
+    return {
+      openSuggestion: source.available ? openScheduleSuggestion : undefined,
+      openOnSend: () => source.available && openScheduleOnSend(),
+    }
+  },
+}))
 vi.mock("@/lib/i18n-context", () => ({
   useI18n: () => ({ t: (k: string) => k, language: "en", setLanguage: vi.fn() }),
 }))
@@ -88,6 +101,7 @@ vi.mock("@/components/chat", () => ({
     attachments,
     topSlot,
     leftSlot,
+    scheduleAction,
   }: {
     value: string
     onChange: (v: string) => void
@@ -95,10 +109,12 @@ vi.mock("@/components/chat", () => ({
     attachments?: { items: Attachment[] }
     topSlot?: React.ReactNode
     leftSlot?: React.ReactNode
+    scheduleAction?: () => void
   }) => (
     <div>
       <textarea data-testid="composer" value={value} onChange={(e) => onChange(e.target.value)} />
       <button onClick={onSend}>send</button>
+      {scheduleAction && <button onClick={scheduleAction}>schedule</button>}
       <span data-testid="attach-count">{attachments?.items.length ?? 0}</span>
       {topSlot}
       {leftSlot}
@@ -185,6 +201,10 @@ beforeEach(() => {
   createSession.mockClear()
   promptSpy.mockClear()
   createTeamSession.mockClear()
+  observeScheduleSource.mockClear()
+  openScheduleSuggestion.mockClear()
+  openScheduleOnSend.mockReset().mockReturnValue(false)
+  maybeOfferFreeTrial.mockClear()
 })
 
 describe("Home draft survives navigation", () => {
@@ -317,6 +337,47 @@ describe("Team mode uses the same bucket as single-agent mode", () => {
     expect(screen.queryByTestId("members")).toBeNull()
     // …and the text is still there: the fallback must not cost the draft.
     expect(composer().value).toBe("x")
+  })
+})
+
+describe("Home offers a scheduled task from the current composer", () => {
+  it("keeps Team context and the original text without sending a normal message", async () => {
+    const text = "每天早上8点提醒我喝水"
+    agents = [{ id: OPENCODE_DEFAULT_AGENT_ID, name: "OpenCode" }, { id: "acp:helper", name: "Helper" }]
+    openScheduleOnSend.mockReturnValue(true)
+    renderApp((patch) => patch(HOME_DRAFT_KEY, {
+      text, mode: "team", agentId: OPENCODE_DEFAULT_AGENT_ID, memberIds: ["acp:helper"], membersTouched: true,
+    }))
+
+    expect(observeScheduleSource).toHaveBeenLastCalledWith({
+      text, workspace: "/ws", agentId: OPENCODE_DEFAULT_AGENT_ID, mode: { kind: "team", memberIds: ["acp:helper"] },
+      model: "openai/gpt-5", sourceKey: HOME_DRAFT_KEY, available: true,
+    })
+    fireEvent.click(screen.getByRole("button", { name: "schedule" }))
+    expect(openScheduleSuggestion).toHaveBeenCalledOnce()
+    await act(async () => { fireEvent.click(screen.getByText("send")) })
+    expect(openScheduleOnSend).toHaveBeenCalledOnce()
+    expect(maybeOfferFreeTrial).not.toHaveBeenCalled()
+    expect(createSession).not.toHaveBeenCalled()
+    expect(createTeamSession).not.toHaveBeenCalled()
+    expect(promptSpy).not.toHaveBeenCalled()
+    expect(composer().value).toBe(text)
+  })
+
+  it("leaves attachment-bearing requests on the normal send path", async () => {
+    const text = "每天早上8点读取这份报告"
+    const wire = { type: "file", mime: "image/png", url: "data:image/png;base64,AAAA" }
+    materializeResult = { attachments: [wire], noteText: "" }
+    openScheduleOnSend.mockReturnValue(true)
+    renderApp((patch) => patch(HOME_DRAFT_KEY, { text, attachments: [fakeAttachment("file")] }))
+
+    expect(observeScheduleSource).toHaveBeenLastCalledWith(expect.objectContaining({ text, available: false }))
+    expect(screen.queryByRole("button", { name: "schedule" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText("send"))
+    await waitFor(() => expect(promptSpy).toHaveBeenCalledWith("new-session", text, expect.objectContaining({
+      attachments: [wire],
+    })))
+    expect(openScheduleOnSend).not.toHaveBeenCalled()
   })
 })
 

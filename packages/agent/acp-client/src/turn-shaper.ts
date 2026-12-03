@@ -64,6 +64,7 @@ export class TurnShaper {
   private turnCost: number | undefined
   private modelID: string | undefined
   private userSeq = 0
+  private scheduledMessageId: string | undefined
   // Sealed between turns: after endTurn/failTurn, late session/update frames
   // (an aborted agent keeps emitting until cancel lands) must not re-open a
   // message *after* the turn was finished — that renders zombie content past
@@ -84,13 +85,14 @@ export class TurnShaper {
    * it the optimistic temp message never reconciles and other clients of the
    * same session never see the prompt).
    */
-  startTurn(userText?: string): void {
+  startTurn(userText?: string, scheduledMessageId?: string): void {
     this.current = null
     this.sealed = false
     this.tools.clear()
     this.turnCost = undefined
+    this.scheduledMessageId = scheduledMessageId
     if (userText) {
-      const messageID = `acp_usr_${this.sessionId}_${this.epoch}_${this.userSeq++}`
+      const messageID = scheduledMessageId ?? `acp_usr_${this.sessionId}_${this.epoch}_${this.userSeq++}`
       const createdAt = this.now()
       this.emitPart({
         id: this.newPartId(),
@@ -178,6 +180,7 @@ export class TurnShaper {
    * stats footer.
    */
   endTurn(stopReason: StopReason, usage?: Usage | null): void {
+    this.sealed = true
     if (!this.current) return
     const finish = FINISH_BY_STOP_REASON[stopReason] ?? "stop"
     const info = this.messageInfo(this.current, finish)
@@ -192,7 +195,6 @@ export class TurnShaper {
     if (this.turnCost !== undefined) info.cost = this.turnCost
     this.emit({ type: "message.updated", properties: { info } })
     this.current = null
-    this.sealed = true
   }
 
   /** Fail the turn: seal the open message (if any) and surface the error. */
@@ -378,6 +380,7 @@ export class TurnShaper {
       id: msg.id,
       sessionID: this.sessionId,
       role: "assistant",
+      ...(this.scheduledMessageId && { parentID: this.scheduledMessageId }),
       time: { created: msg.createdAt, completed: this.now() },
       // TODO(W1b): surface the real model from session_info_update when available.
       modelID: this.modelID ?? this.agentId,

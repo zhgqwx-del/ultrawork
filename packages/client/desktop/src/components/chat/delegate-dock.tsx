@@ -1,28 +1,17 @@
-// Active-delegates dock (ADR-031 ②): the delegate tool call is BLOCKING, so
-// while it runs the transcript card has no sessionId yet — a child session's
-// permission.asked would hang invisibly. This dock shows relayed child
-// permissions inline + live delegate activity.
-// Renders nothing when there is no activity (zero footprint for non-users).
-//
-// PURE RENDERER (ADR-048). The SSE subscription and the pending-permission state
-// live in `useDelegateRows` at session level, because the maximized preview
-// re-parents this dock (chat column ⇄ bottom bar) and React treats a move between
-// branches as unmount + remount. Owning the state here meant a remount silently
-// dropped every pending permission: the delegate SSE replays a snapshot of the
-// DELEGATES but never re-sends pending permission requests, so a child agent that
-// had asked for permission would block until its sidecar timed out — nothing on
-// screen, nothing to click.
+// Child agents can ask for input while the leader is blocked on a delegate call.
+// The owning Session keeps the rows and pending requests as the dock moves (ADR-048).
 
 import { Bot, Loader2, ShieldQuestion } from "lucide-react"
+import { QuestionDock } from "@/components/chat/question-dock"
 import { Button } from "@/components/ui/button"
 import { useI18n } from "@/lib/i18n-context"
 import type { DelegateRows } from "@/lib/use-delegate-rows"
 
 export function DelegateDock({ rows }: { rows: DelegateRows }) {
   const { t } = useI18n()
-  const { active, permissions: visiblePermissions, reply } = rows
+  const { active, permissions, questions, reply, replyQuestion } = rows
 
-  if (active.length === 0 && visiblePermissions.length === 0) return null
+  if (active.length === 0 && permissions.length === 0 && questions.length === 0) return null
 
   return (
     <div className="w-full max-w-[860px] px-4 pt-2">
@@ -39,9 +28,9 @@ export function DelegateDock({ rows }: { rows: DelegateRows }) {
             </span>
           </div>
         ))}
-        {visiblePermissions.map((pending) => (
+        {permissions.map((pending) => (
           <div
-            key={pending.request.id}
+            key={`permission:${pending.delegateId}:${pending.sessionId}:${pending.request.id}`}
             className="flex flex-wrap items-center gap-2 rounded-md border border-amber-400/50 bg-amber-400/10 px-2 py-1.5"
           >
             <ShieldQuestion className="size-4 shrink-0 text-amber-500" />
@@ -63,6 +52,14 @@ export function DelegateDock({ rows }: { rows: DelegateRows }) {
               </Button>
             </div>
           </div>
+        ))}
+        {questions.map((pending) => (
+          <QuestionDock
+            key={`question:${pending.delegateId}:${pending.sessionId}:${pending.request.id}`}
+            request={pending.request}
+            onReply={(answers) => void replyQuestion(pending, answers)}
+            onReject={() => void replyQuestion(pending)}
+          />
         ))}
       </div>
     </div>

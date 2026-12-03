@@ -1,6 +1,8 @@
 // /orchestration/* route shapes against a stubbed Orchestrator.
 
 import { describe, it, expect } from "bun:test"
+import { realpathSync } from "node:fs"
+import type { Connector, ConnectorEventHandler } from "@agent/connector"
 import type {
   DelegateEvent,
   DelegateManager,
@@ -9,8 +11,11 @@ import type {
   Orchestrator,
   OrchestrationRun,
   OrchestratorEvent,
+  SpawnOptions,
+  TaskResult,
 } from "@agent/orchestrator"
 import {
+  DelegateManager as RealDelegateManager,
   DelegateRequestError,
   GovernanceError,
   RecipeValidationError,
@@ -72,6 +77,7 @@ function stubDelegates(behavior: DelegateStubBehavior = {}): DelegateManager {
       behavior.delegate ??
       (async () => ({ status: "completed", sessionId: "child-1", deliverable: "done" }) as DelegateResult),
     list: () => behavior.records ?? [sampleDelegate()],
+    snapshot: () => ({ type: "delegate.snapshot", properties: { delegates: behavior.records ?? [sampleDelegate()], interactions: [] } }),
     subscribe: behavior.subscribe ?? (() => () => {}),
   } as unknown as DelegateManager
 }
@@ -289,6 +295,75 @@ describe("delegate routes", () => {
     const second = decoder.decode((await reader.read()).value)
     expect(second).toContain('"type":"delegate.updated"')
     await reader.cancel()
+  })
+
+  it("replays a Team member's pending asks and only answers an exact live request", async () => {
+    const workspace = realpathSync(process.cwd())
+    const permission = { id: "perm-live", sessionID: "child-live", permission: "edit", patterns: ["project"], metadata: {}, always: [] }
+    const question = { id: "question-live", sessionID: "child-live", questions: [{ header: "Child choice", question: "Select a target?", options: [{ label: "Project", description: "Default" }] }] }
+    let onChildEvent: ConnectorEventHandler | undefined
+    let settle!: (result: TaskResult) => void
+    const done = new Promise<TaskResult>((resolve) => { settle = resolve })
+    const orchestrator = {
+      spawn: async (options: SpawnOptions) => {
+        onChildEvent = options.onEvent
+        return { taskId: "task-fixture", sessionId: "child-live", agentId: options.agentId, done }
+      },
+    } as unknown as Orchestrator
+    const replies: Array<[string, unknown]> = []
+    const connector = {
+      getBackend: () => ({
+        api: {
+          listPermissions: async () => [permission],
+          listQuestions: async () => [question],
+          replyQuestion: async (id: string, answers: string[][]) => { replies.push([id, answers]) },
+        },
+        replyPermission: async (sessionId: string, id: string, reply: string) => { replies.push([id, [sessionId, reply]]) },
+      }),
+      capabilitiesOf: () => ({ model: false }),
+    } as unknown as Connector
+    const delegates = new RealDelegateManager({ orchestrator, connectorFor: () => connector })
+    const app = orchestrationRoutes(orchestrator, delegates, { listAgents: () => [] })
+    const run = delegates.delegate({ agentId: "opencode:default", task: "Wait for the user", workspace, ownerSessionId: "team-owner" })
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+    async function snapshot() {
+      reader = (await app.request("/orchestration/delegates/events")).body!.getReader()
+      const frame = new TextDecoder().decode((await reader.read()).value)
+      await reader.cancel()
+      reader = undefined
+      return JSON.parse(frame.trim().replace(/^data: */, ""))
+    }
+    try {
+      while (!delegates.list()[0]?.sessionId) await Promise.resolve()
+      const [child] = delegates.list()
+      onChildEvent!({ type: "permission.asked", properties: permission })
+      onChildEvent!({ type: "question.asked", properties: question })
+      // A backend event for another session must not enter this delegate's state.
+      onChildEvent!({ type: "permission.asked", properties: { ...permission, id: "foreign", sessionID: "other-child" } })
+      expect((await snapshot()).properties.interactions).toEqual([
+        { delegateId: child.id, sessionId: child.sessionId, kind: "permission", request: permission },
+        { delegateId: child.id, sessionId: child.sessionId, kind: "question", request: question },
+      ])
+      const reply = (body: Record<string, unknown>) => app.request(`/orchestration/delegates/${child.id}/interaction`, {
+        method: "POST", body: JSON.stringify({ ownerSessionId: "team-owner", sessionId: child.sessionId, workspace, ...body }),
+      })
+      expect((await reply({ kind: "permission", requestId: permission.id, reply: "once", ownerSessionId: "other-owner" })).status).toBe(409)
+      expect((await reply({ kind: "permission", requestId: permission.id, reply: "once", sessionId: "other-child" })).status).toBe(409)
+      expect((await reply({ kind: "permission", requestId: question.id, reply: "once" })).status).toBe(409)
+      expect(replies).toEqual([])
+      expect((await reply({ kind: "permission", requestId: permission.id, reply: "once" })).status).toBe(200)
+      expect((await reply({ kind: "permission", requestId: permission.id, reply: "once" })).status).toBe(409)
+      expect((await snapshot()).properties.interactions).toEqual([
+        { delegateId: child.id, sessionId: child.sessionId, kind: "question", request: question },
+      ])
+      expect((await reply({ kind: "question", requestId: question.id, answers: [["Project"]] })).status).toBe(200)
+      expect(replies).toEqual([[permission.id, [child.sessionId, "once"]], [question.id, [["Project"]]]])
+      expect((await snapshot()).properties.interactions).toEqual([])
+    } finally {
+      await reader?.cancel()
+      settle({ status: "cancelled", sessionId: "child-live" })
+      await run
+    }
   })
 
   it("GET /orchestration/agents lists delegate targets", async () => {

@@ -3,10 +3,17 @@ import { spawnSync } from "node:child_process"
 import { existsSync, readdirSync, statSync } from "node:fs"
 import path from "node:path"
 
-export function ensureVendorPatches(rootDir: string): void {
+export function vendorPatchFiles(rootDir: string): string[] {
   const patchDir = path.join(rootDir, "patches")
   const canonical = path.join(patchDir, "vendor-opencode-config-fix.patch")
   if (!existsSync(canonical) || !statSync(canonical).isFile()) throw new Error(`Missing canonical vendor patch: ${canonical}. Restore the tracked patch before installing or building.`)
+  return [canonical, ...readdirSync(patchDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name !== path.basename(canonical) && /^vendor-opencode-.*\.patch$/.test(entry.name))
+    .map((entry) => path.join(patchDir, entry.name))].sort()
+}
+
+export function ensureVendorPatches(rootDir: string): string[] {
+  const patches = vendorPatchFiles(rootDir)
   const vendorDir = path.join(rootDir, "vendor", "opencode")
   // Ask Git whether cwd is a worktree root instead of comparing its absolute
   // path with Bun's realpath: Windows may return an 8.3 alias in one and the
@@ -17,9 +24,6 @@ export function ensureVendorPatches(rootDir: string): void {
   // git apply called from a plain folder inside a parent repo can filter every
   // file away yet return success, even for --check and --reverse --check.
   if (!isVendorWorktree) throw new Error(`vendor/opencode must be its own initialized Git working tree: ${vendorDir}. Run git submodule update --init --recursive; a parent repository or source archive is insufficient.`)
-  const patches = [canonical, ...readdirSync(patchDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name !== path.basename(canonical) && /^vendor-opencode-.*\.patch$/.test(entry.name))
-    .map((entry) => path.join(patchDir, entry.name))].sort()
   const git = (args: string[]) => spawnSync("git", ["apply", ...args], { cwd: vendorDir, encoding: "utf8", windowsHide: true })
   const plans: { patch: string; includes: string[] }[] = []
   const seen = new Set<string>()
@@ -61,4 +65,5 @@ export function ensureVendorPatches(rootDir: string): void {
     if (verified.status !== 0) throw new Error(`Vendor patch verification failed: ${path.basename(plan.patch)}. ${verified.stderr || verified.error || ""}`)
     console.log(`[vendor] Applied ${plan.includes.length} pending file(s): ${path.basename(plan.patch)}`)
   }
+  return patches
 }

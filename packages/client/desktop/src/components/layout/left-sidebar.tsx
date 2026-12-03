@@ -19,9 +19,13 @@ import {
   Sparkles,
   Wrench,
   Radio,
+  CalendarClock,
+  LayoutGrid,
+  ChevronDown,
 } from "lucide-react"
 import { Logo } from "@/components/ui/logo"
-import { useNavigate, useLocation } from "react-router-dom"
+import { UnreadBadge } from "@/components/ui/unread-badge"
+import { NavLink, useNavigate, useLocation } from "react-router-dom"
 import type { Session } from "@agent/api-client"
 import {
   Tooltip,
@@ -50,6 +54,8 @@ import { sessionDraftKey, useDraftDispatch } from "@/lib/draft-context"
 import { useWorkspace } from "@/lib/workspace-context"
 import { WeChatIcon, WeComIcon, DingTalkIcon, FeishuIcon } from "@/components/brand-icons"
 import type { ComponentType } from "react"
+import { SCHEDULED_TASKS_PATH } from "@/lib/scheduling-client"
+import { useScheduledSessions } from "@/lib/use-scheduled-sessions"
 
 /** Brand icon per channel type — same registry as the settings page. A type with
  *  no icon here still gets a badge, just a generic one. */
@@ -77,6 +83,32 @@ export const EXTENSION_ENTRIES: {
   { section: "skills", icon: Sparkles, labelKey: "settingsPage.skills" },
   { section: "tools", icon: Wrench, labelKey: "settingsPage.tools" },
 ]
+
+const NAV_ROW_CLASS = "flex h-8 min-w-0 items-center gap-2 rounded-lg px-2.5 text-left text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)]"
+const NAV_HOVER_CLASS = "hover:bg-[var(--sidebar-accent)] hover:text-[var(--sidebar-fg)]"
+
+function ScheduleNavLink({ collapsed = false, pendingCount }: { collapsed?: boolean; pendingCount: number }) {
+  const { t } = useI18n()
+  const label = t("sidebar.scheduled")
+  const link = (
+    <NavLink to={SCHEDULED_TASKS_PATH} aria-label={label} className={cn(
+      NAV_ROW_CLASS, NAV_HOVER_CLASS,
+      "relative aria-[current=page]:bg-[var(--sidebar-accent)] aria-[current=page]:text-[var(--sidebar-fg)]",
+      collapsed ? "size-9 justify-center px-0 text-[var(--sidebar-fg-muted)]" : "text-[var(--sidebar-fg-soft)]",
+    )}>
+      <CalendarClock className="size-4 shrink-0" />
+      {!collapsed && <span className="truncate">{label}</span>}
+      <UnreadBadge count={pendingCount} aria-label={t("schedule.pendingBadge", { count: pendingCount })}
+        className={collapsed ? "absolute right-0 top-0" : "ml-auto shrink-0"} />
+    </NavLink>
+  )
+  return collapsed ? (
+    <Tooltip>
+      <TooltipTrigger asChild>{link}</TooltipTrigger>
+      <TooltipContent side="right">{label}</TooltipContent>
+    </Tooltip>
+  ) : link
+}
 
 function formatTime(timestamp: number, t: (key: string) => string, language?: string): string {
   const now = Date.now()
@@ -185,7 +217,7 @@ export function groupSessionsByDate(
 export function LeftSidebar() {
   const navigate = useNavigate()
   const location = useLocation()
-  const { leftOpen, toggleLeft } = useSidebar()
+  const { leftOpen, setLeftOpen, toggleLeft } = useSidebar()
   const {
     sessions,
     loading,
@@ -198,12 +230,16 @@ export function LeftSidebar() {
     loadMore,
   } = useSessionsContext()
   const [showSearch, setShowSearch] = useState(false)
+  const searchControls = useRef<HTMLDivElement>(null)
+  const searchInput = useRef<HTMLInputElement>(null)
+  const searchTrigger = useRef<HTMLButtonElement>(null)
   const { toggleFavorite, isFavorite } = useFavorites()
   const { entryOf } = useTeamSessions()
   const { entryOf: channelEntryOf } = useChannelSessions()
   const { isUnread } = useUnread()
   const { dropDraft } = useDraftDispatch()
   const { workspacePath } = useWorkspace()
+  const { scheduledIds, pendingCount } = useScheduledSessions(workspacePath)
   const { t, language } = useI18n()
 
   // "+" goes Home instead of creating a session: the session is born on the
@@ -246,6 +282,46 @@ export function LeftSidebar() {
   const isSettings = isSettingsPath(location.pathname)
   const effectiveOpen = leftOpen && !isSettings
 
+  const hideSearch = useCallback(() => {
+    setShowSearch(false)
+    setSearchQuery("")
+  }, [setSearchQuery])
+
+  function closeSearch() {
+    hideSearch()
+    searchTrigger.current?.focus()
+  }
+
+  useEffect(() => {
+    if (isSettings) return
+    function findSessions(event: KeyboardEvent) {
+      const modifier = isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+      if (event.defaultPrevented || event.isComposing || !modifier || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return
+      const target = event.target
+      if (target !== searchInput.current && target instanceof Element &&
+        target.closest('input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"]), [role="dialog"], [role="menu"]')) return
+      event.preventDefault()
+      if (!leftOpen) setLeftOpen(true)
+      setShowSearch(true)
+      searchInput.current?.focus()
+      searchInput.current?.select()
+    }
+    window.addEventListener("keydown", findSessions)
+    return () => window.removeEventListener("keydown", findSessions)
+  }, [isSettings, leftOpen, setLeftOpen])
+
+  useEffect(() => {
+    if (!effectiveOpen || !showSearch || searchQuery.trim()) return
+    // Wait for click so collapsing the field cannot shift a session row while
+    // the pointer is still pressing it.
+    function dismissEmptySearch(event: MouseEvent) {
+      const control = event.target instanceof Element ? event.target.closest("button, input") : null
+      if (!control || !searchControls.current?.contains(control)) hideSearch()
+    }
+    document.addEventListener("click", dismissEmptySearch, true)
+    return () => document.removeEventListener("click", dismissEmptySearch, true)
+  }, [effectiveOpen, showSearch, searchQuery, hideSearch])
+
   // The query also goes to the SERVER (useSessions), so results are no longer
   // limited to the loaded window — this local pass only keeps the list responsive
   // between a keystroke and the debounced round-trip. Same substring rule, so it
@@ -253,9 +329,9 @@ export function LeftSidebar() {
   const filteredSessions = useMemo(
     () =>
       sessions.filter((session) =>
-        session.title.toLowerCase().includes(searchQuery.toLowerCase())
+        !scheduledIds.has(session.id) && session.title.toLowerCase().includes(searchQuery.toLowerCase())
       ),
-    [sessions, searchQuery]
+    [sessions, scheduledIds, searchQuery]
   )
 
   // Freeze the order while the pointer is over the list: an IM message floating an
@@ -305,7 +381,7 @@ export function LeftSidebar() {
           <>
             {/* Expanded: Brand. Sidebar collapse lives in the main-area TopBar
                 (single toggle, avoids the duplicate that sat here). */}
-            <div onMouseDown={handleDrag} className="flex shrink-0 items-center gap-3 p-4 pt-9">
+            <div onMouseDown={handleDrag} className="flex shrink-0 items-center gap-3 px-4 pt-9 pb-3">
               <button
                 onClick={() => navigate("/")}
                 className="flex items-center gap-2.5 transition-opacity hover:opacity-80"
@@ -322,82 +398,113 @@ export function LeftSidebar() {
               </button>
             </div>
 
-            {/* Action buttons: new-task, then the capability-extension shortcuts
-                (Connectors / Skills / Tools / Channels), with search last (a
-                low-frequency utility). Six size-8 icons fit the w-64 rail; the
-                extensions deep-link into /settings via router state — pure nav. */}
-            <nav className="flex shrink-0 items-center gap-1 px-3">
-              <Tooltip>
-                <TooltipTrigger asChild>
+            <nav className="mx-3 grid shrink-0 gap-0.5">
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className={cn(NAV_ROW_CLASS, "bg-[var(--sidebar-accent-hover)] text-[var(--sidebar-fg)] hover:bg-[var(--sidebar-accent)]")}
+              >
+                <Plus className="size-4 shrink-0 text-[var(--color-brand)]" />
+                <span className="truncate">{t("sidebar.newTask")}</span>
+              </button>
+              <ScheduleNavLink pendingCount={pendingCount} />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
                   <button
-                    onClick={handleNewChat}
-                    className="flex size-8 items-center justify-center rounded-lg text-[var(--sidebar-fg-muted)] transition-colors hover:bg-[var(--sidebar-accent)] hover:text-[var(--sidebar-fg)]"
+                    type="button"
+                    className={cn(NAV_ROW_CLASS, NAV_HOVER_CLASS, "text-[var(--sidebar-fg-muted)] data-[state=open]:bg-[var(--sidebar-accent)] data-[state=open]:text-[var(--sidebar-fg)]")}
                   >
-                    <Plus className="size-4" />
+                    <LayoutGrid className="size-4 shrink-0" />
+                    <span className="truncate">{t("sidebar.extensions")}</span>
+                    <ChevronDown className="ml-auto size-3.5 shrink-0 opacity-60" />
                   </button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{t("sidebar.newTask")}</TooltipContent>
-              </Tooltip>
-
-              {EXTENSION_ENTRIES.map((entry) => (
-                <Tooltip key={entry.section}>
-                  <TooltipTrigger asChild>
-                    <button
-                      onClick={() => navigate("/settings", { state: { section: entry.section } })}
-                      aria-label={t(entry.labelKey)}
-                      className="flex size-8 items-center justify-center rounded-lg text-[var(--sidebar-fg-muted)] transition-colors hover:bg-[var(--sidebar-accent)] hover:text-[var(--sidebar-fg)]"
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="w-[var(--radix-dropdown-menu-trigger-width)] rounded-lg">
+                  {EXTENSION_ENTRIES.map((entry) => (
+                    <DropdownMenuItem
+                      key={entry.section}
+                      onSelect={() => navigate("/settings", { state: { section: entry.section } })}
                     >
-                      <entry.icon className="size-4" />
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">{t(entry.labelKey)}</TooltipContent>
-                </Tooltip>
-              ))}
-
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    onClick={() => setShowSearch(!showSearch)}
-                    // Every sibling in this row carries one; this control had only
-                    // a tooltip, leaving it unnamed for assistive tech (and for
-                    // any test that asks for controls by name).
-                    aria-label={t("sidebar.search")}
-                    className={cn(
-                      "flex size-8 items-center justify-center rounded-lg transition-colors",
-                      showSearch
-                        ? "bg-[var(--sidebar-accent)] text-[var(--sidebar-fg)]"
-                        : "text-[var(--sidebar-fg-muted)] hover:bg-[var(--sidebar-accent)] hover:text-[var(--sidebar-fg)]"
-                    )}
-                  >
-                    <Search className="size-4" />
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{t("sidebar.search")}</TooltipContent>
-              </Tooltip>
-
-              {/* TODO: 定时任务 (sidebar.scheduled) — 未实现，暂隐藏 */}
-              {/* TODO: 自定义 (sidebar.custom) — 未实现，暂隐藏 */}
+                      <entry.icon />
+                      {t(entry.labelKey)}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </nav>
 
-            {/* Search Input (conditional) */}
-            {showSearch && (
-              <div className="shrink-0 px-3 pt-2">
-                <div className="relative">
-                  <Search className="absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--sidebar-fg-muted)]" />
-                  <input
-                    type="text"
-                    placeholder={t("sidebar.searchPlaceholder")}
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    autoFocus
-                    className="w-full select-text rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)] py-1.5 pl-9 pr-3 text-[13px] text-[var(--sidebar-fg)] placeholder:text-[var(--sidebar-fg-muted)] focus:border-[var(--color-primary)] focus:outline-none focus:ring-1 focus:ring-[var(--color-primary)]"
-                  />
+            <section aria-labelledby="sidebar-history-title" className="mx-3 mt-2 flex min-h-0 flex-1 flex-col border-t border-[var(--sidebar-border)] pt-1.5">
+              <div
+                ref={searchControls}
+                className="shrink-0"
+                onKeyDown={(event) => {
+                  if (!showSearch || event.nativeEvent.isComposing) return
+                  if (event.key === "Escape") {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    closeSearch()
+                  } else if (event.key === "Tab" && !searchQuery.trim()) {
+                    requestAnimationFrame(() => {
+                      const controls = searchControls.current
+                      if (controls && !controls.contains(document.activeElement)) hideSearch()
+                    })
+                  }
+                }}
+              >
+                <div className="flex items-center justify-between px-2.5 pb-1">
+                  <h2 id="sidebar-history-title" className="text-xs font-medium text-[var(--sidebar-fg-muted)]">{t("sidebar.history")}</h2>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        ref={searchTrigger}
+                        type="button"
+                        onClick={() => showSearch ? closeSearch() : setShowSearch(true)}
+                        aria-label={t("sidebar.search")}
+                        aria-expanded={showSearch}
+                        aria-controls={showSearch ? "sidebar-history-search" : undefined}
+                        aria-keyshortcuts={isMacOS ? "Meta+F" : "Control+F"}
+                        className={cn(
+                          "flex size-7 items-center justify-center rounded-md text-[var(--sidebar-fg-muted)] transition-colors",
+                          showSearch
+                            ? "bg-[var(--sidebar-accent)] text-[var(--sidebar-fg)]"
+                            : NAV_HOVER_CLASS
+                        )}
+                      >
+                        <Search className="size-3.5" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{t("sidebar.search")} · {isMacOS ? "⌘F" : "Ctrl+F"}</TooltipContent>
+                  </Tooltip>
                 </div>
-              </div>
-            )}
 
-            {/* Task/Sessions list */}
-            <div className="mt-2 flex min-h-0 flex-1 flex-col overflow-hidden px-3">
+                {showSearch && (
+                  <div className="relative mb-2">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--sidebar-fg-muted)]" />
+                    <input
+                      ref={searchInput}
+                      id="sidebar-history-search"
+                      type="text"
+                      aria-label={t("sidebar.search")}
+                      placeholder={t("sidebar.searchPlaceholder")}
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      autoFocus
+                      className="w-full select-text rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)] py-1.5 pl-9 pr-8 text-[13px] text-[var(--sidebar-fg)] placeholder:text-[var(--sidebar-fg-muted)] focus:border-[var(--color-primary)] focus:outline-none focus:ring-1 focus:ring-[var(--color-primary)]"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        aria-label={t("sidebar.clearSearch")}
+                        onClick={() => { setSearchQuery(""); searchInput.current?.focus() }}
+                        className={cn("absolute right-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-[var(--sidebar-fg-muted)]", NAV_HOVER_CLASS)}
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div
                 onMouseEnter={freezeOrder}
                 onMouseLeave={thawOrder}
@@ -485,7 +592,7 @@ export function LeftSidebar() {
                   </div>
                 )}
               </div>
-            </div>
+            </section>
 
             {/* Footer: User avatar + Settings.
                 019 后续：「自动化」（流水线/Fan-out）入口暂时下线——surface 需一次真正
@@ -561,7 +668,7 @@ export function LeftSidebar() {
                 </Tooltip>
               )}
 
-              {/* Extensions: collapsed-rail parity with the expanded list. */}
+              {/* Keep direct extension shortcuts on the collapsed rail. */}
               {EXTENSION_ENTRIES.map((entry) => (
                 <Tooltip key={entry.section}>
                   <TooltipTrigger asChild>
@@ -576,6 +683,7 @@ export function LeftSidebar() {
                   <TooltipContent side="right">{t(entry.labelKey)}</TooltipContent>
                 </Tooltip>
               ))}
+              <ScheduleNavLink collapsed pendingCount={pendingCount} />
               {/* 019 后续：折叠态「自动化」入口同步下线（见展开态注释 / 019 §7）。 */}
             </div>
 

@@ -127,8 +127,8 @@ export function opencodeBaseUrl(): string {
   return import.meta.env.DEV ? "" : `http://localhost:${ports.opencode}`
 }
 
-export function gatewayBaseUrl(): string {
-  return import.meta.env.DEV ? "/channel" : `http://localhost:${ports.gateway}/channel`
+export function gatewayBaseUrl(port = ports.gateway): string {
+  return import.meta.env.DEV ? "/channel" : `http://localhost:${port}/channel`
 }
 
 export function knowledgeBaseUrl(): string {

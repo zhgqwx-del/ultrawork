@@ -73,7 +73,7 @@ jobs:
       - name: Typecheck
         run: bun run --bun turbo run typecheck
       - name: Brand build, icon and setup contracts (including Windows)
-        run: bun test scripts/brand-build.test.ts scripts/brand-sidecars.test.ts scripts/sidecar-freshness.test.ts scripts/mywork-icon.test.ts scripts/macos-icon.test.ts scripts/brand-macos-icon.test.ts scripts/setup.test.ts scripts/vendor-dependencies.test.ts scripts/vendor-patches.test.ts scripts/sync-plugin-version.test.ts scripts/release-ci.test.ts scripts/linux-install-layout.test.ts
+        run: bun test scripts/brand-build.test.ts scripts/brand-sidecars.test.ts scripts/sidecar-freshness.test.ts scripts/mywork-icon.test.ts scripts/macos-icon.test.ts scripts/brand-macos-icon.test.ts scripts/setup.test.ts scripts/vendor-dependencies.test.ts scripts/vendor-patches.test.ts scripts/sync-plugin-version.test.ts scripts/release-ci.test.ts scripts/linux-install-layout.test.ts scripts/verify-release-rpm.test.ts
       - name: Preserve failed ICNS comparison evidence
         if: failure()
         uses: actions/upload-artifact@v4
@@ -85,7 +85,7 @@ jobs:
       - name: Default macOS icon drift guard
         run: bun run --bun scripts/gen-macos-icon.ts --check
       - name: Typecheck build and packaging automation
-        run: bun run --bun tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --types bun --skipLibCheck scripts/vendor-dependencies.ts scripts/vendor-patches.ts scripts/vendor-dependencies.test.ts scripts/vendor-patches.test.ts scripts/setup.ts scripts/setup.test.ts scripts/build-opencode.ts scripts/build-acp.ts scripts/build-gateway.ts scripts/build-knowledge.ts scripts/sidecar-freshness.ts scripts/sidecar-freshness.test.ts scripts/tauri-brand.ts scripts/build-release.ts scripts/sync-plugin-version.ts scripts/sync-plugin-version.test.ts scripts/macos-icon.ts scripts/macos-icon.test.ts scripts/brand-macos-icon.test.ts scripts/gen-macos-icon.ts scripts/release-ci.ts scripts/release-ci.test.ts scripts/linux-install-layout.ts scripts/linux-install-layout.test.ts
+        run: bun run --bun tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --types bun --skipLibCheck scripts/vendor-dependencies.ts scripts/vendor-patches.ts scripts/vendor-dependencies.test.ts scripts/vendor-patches.test.ts scripts/setup.ts scripts/setup.test.ts scripts/build-opencode.ts scripts/build-acp.ts scripts/build-gateway.ts scripts/build-knowledge.ts scripts/sidecar-freshness.ts scripts/sidecar-freshness.test.ts scripts/tauri-brand.ts scripts/build-release.ts scripts/sync-plugin-version.ts scripts/sync-plugin-version.test.ts scripts/macos-icon.ts scripts/macos-icon.test.ts scripts/brand-macos-icon.test.ts scripts/gen-macos-icon.ts scripts/release-ci.ts scripts/release-ci.test.ts scripts/linux-install-layout.ts scripts/linux-install-layout.test.ts scripts/verify-release-install.ts scripts/verify-release-rpm.test.ts
       - name: Brand identity and runtime contracts (including Windows)
         working-directory: packages/core/brand
         run: bun run --bun vitest run
@@ -110,6 +110,24 @@ jobs:
         run: bun run --bun vitest run src/__tests__/delegate.test.ts
       - name: Typecheck free model diagnostics
         run: bun run --bun tsc --noEmit --strict --target ESNext --module ESNext --moduleResolution bundler --types bun --skipLibCheck scripts/verify-free-zen.ts scripts/verify-free-zen-errors.ts scripts/verify-free-zen-native-macos.ts packages/client/desktop/e2e/free-model-reliability.e2e.ts
+      - name: Scheduled task service contracts (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          bun test
+          packages/agent/acp-client/src/__tests__/schedule-time.test.ts
+          packages/agent/acp-client/src/__tests__/schedule-store.test.ts
+          packages/agent/acp-client/src/__tests__/schedule-service.test.ts
+          packages/agent/acp-client/src/__tests__/schedule-listing.test.ts
+          packages/agent/acp-client/src/__tests__/scheduled-custom-recovery.test.ts
+          packages/agent/acp-client/src/__tests__/scheduled-opencode-profile.test.ts
+      - name: Scheduled task desktop contracts (Windows)
+        if: runner.os == 'Windows'
+        working-directory: packages/client/desktop
+        run: >-
+          bun run --bun vitest run
+          src/__tests__/components/schedule-editor.test.tsx
+          src/__tests__/pages/scheduling-route.test.tsx
+          src/__tests__/lib/scheduled-notifications.test.tsx
       # Unit tests run on macOS + Linux. Skipped on Windows: several timer-heavy
       # sidecar suites (ACP idle-guard / keepalive watchdogs) leave open handles
       # that make bun/vitest hang on process exit on Windows — a test-harness
@@ -187,10 +205,12 @@ jobs:
       #   python-pptx                         the `pptx-edit` skill (S6) — both of its
       #                                       scripts import it unconditionally, and
       #                                       its gate builds its own fixtures with it
+      # The PDF metadata gate expects the encryption fields exposed by pypdf
+      # 7.1.1. Re-evaluate the pin with the PDF skill when upgrading to 7.2+.
       - name: Install the libraries the skills import
         run: >
           python -m pip install --disable-pip-version-check
-          pypdf pypdfium2 pdfplumber reportlab pillow
+          pypdf==7.1.1 pypdfium2 pdfplumber reportlab pillow
           openpyxl lxml python-docx python-pptx pymupdf
       # LibreOffice on ALL THREE platforms (059 §7, upgraded from option B on
       # 2026-08-03 after the first CI run this branch ever had).
@@ -227,8 +247,7 @@ jobs:
       # macOS and Windows ship CJK faces of their own, so this is a Linux-only need.
       # (macOS caveat: LibreOffice >= 26.8 `--headless` cannot SEE those faces — svp
       # backend + a fontconfig that knows no macOS font dirs. The skills pass
-      # SAL_USE_VCLPLUGIN=osx to soffice for that; gotchas §21⑧-bis. The cask
-      # floats on purpose so this job keeps tracking what a `brew install` user gets.)
+      # SAL_USE_VCLPLUGIN=osx to soffice for that; gotchas §21⑧-bis.)
       - name: Install LibreOffice (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -237,7 +256,12 @@ jobs:
             libreoffice-calc libreoffice-writer fonts-noto-cjk fonts-wqy-zenhei
       - name: Install LibreOffice (macOS)
         if: runner.os == 'macOS'
-        run: brew install --cask libreoffice
+        run: |
+          if ! brew install --cask libreoffice; then
+            echo '::warning::LibreOffice Fresh could not be installed. Running all Office checks with the checksum-verified Still cask.'
+            brew install --cask libreoffice-still
+          fi
+          soffice --version
       - name: Install LibreOffice (Windows)
         if: runner.os == 'Windows'
         run: choco install libreoffice-fresh --no-progress -y
@@ -346,7 +370,7 @@ jobs:
       - name: Install the libraries the skills import
         run: >
           python -m pip install --disable-pip-version-check
-          pypdf pypdfium2 pdfplumber reportlab pillow
+          pypdf==7.1.1 pypdfium2 pdfplumber reportlab pillow
           openpyxl lxml python-docx pymupdf
       # Keyed on the manifest: bump a pinned commit and the cache misses, which is
       # exactly right — a new pin must be re-fetched and re-verified by sha256.

@@ -1213,7 +1213,7 @@ index 16b9e559f27fde78fec6d31e83435c1598db73a7..41e8fb3cd4b1bd20ed119bd5ef4fa9c2
        "/dispose",
        describeRoute({
 diff --git a/packages/opencode/src/session/llm.ts b/packages/opencode/src/session/llm.ts
-index dc89db409e8790700e240052bfcab9a62033569a..41889324789e6615ebaf8fddfdd7bbc6b051009d 100644
+index dc89db409e..3da6078af8 100644
 --- a/packages/opencode/src/session/llm.ts
 +++ b/packages/opencode/src/session/llm.ts
 @@ -17,11 +17,134 @@ import { Flag } from "@/flag/flag"
@@ -1221,11 +1221,11 @@ index dc89db409e8790700e240052bfcab9a62033569a..41889324789e6615ebaf8fddfdd7bbc6
  import { Auth } from "@/auth"
  import { Installation } from "@/installation"
 +import { SessionRetry } from "./retry"
- 
+
  export namespace LLM {
    const log = Log.create({ service: "llm" })
    export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
- 
+
 +  // Ultrawork patch (ADR / gotchas §1): abort a turn if the model stops
 +  // streaming tokens for this long. Some custom providers (observed:
 +  // alibaba-cn/qwen) can stall *after* opening the answer block — the SSE
@@ -1351,23 +1351,36 @@ index dc89db409e8790700e240052bfcab9a62033569a..41889324789e6615ebaf8fddfdd7bbc6
    export type StreamInput = {
      user: MessageV2.User
      sessionID: string
-@@ -63,8 +186,13 @@ export namespace LLM {
- 
+@@ -63,8 +186,26 @@ export namespace LLM {
+
                  const result = yield* Effect.promise(() => LLM.stream({ ...input, abort: ctrl.signal }))
- 
+
 -                return Stream.fromAsyncIterable(result.fullStream, (e) =>
 -                  e instanceof Error ? e : new Error(String(e)),
 +                // Wrap with the idle guard so a model-side stall aborts the
 +                // underlying fetch (ctrl.abort) and fails the stream — which
 +                // flows to processor's Effect.catch(halt) → error terminal →
 +                // session unlocked. Tool execution is excused (see idleGuard).
++                const guarded = idleGuard(result.fullStream, () => ctrl.abort())
 +                return Stream.fromAsyncIterable(
-+                  idleGuard(result.fullStream, () => ctrl.abort()),
++                  {
++                    [Symbol.asyncIterator]() {
++                      return {
++                        next: () => guarded.next(),
++                        return: () => {
++                          // The channel awaits return before closing this
++                          // scope. Interrupt the outstanding read/tool first.
++                          ctrl.abort()
++                          return guarded.return(undefined)
++                        },
++                      }
++                    },
++                  },
 +                  (e) => (e instanceof Error ? e : new Error(String(e))),
                  )
                }),
              ),
-@@ -289,6 +417,11 @@ export namespace LLM {
+@@ -289,6 +430,11 @@ export namespace LLM {
        providerOptions: ProviderTransform.providerOptions(input.model, params.options),
        activeTools: Object.keys(tools).filter((x) => x !== "invalid"),
        tools,
@@ -1379,7 +1392,7 @@ index dc89db409e8790700e240052bfcab9a62033569a..41889324789e6615ebaf8fddfdd7bbc6
        toolChoice: input.toolChoice,
        maxOutputTokens,
        abortSignal: input.abort,
-@@ -306,7 +439,9 @@ export namespace LLM {
+@@ -306,7 +452,9 @@ export namespace LLM {
          ...input.model.headers,
          ...headers,
        },
@@ -1415,13 +1428,352 @@ index 146c73f2771226f4b5319ce1d81a8b27c453b8dd..a56913e85bf54f66f1b4f627d2e78166
                      status.set(ctx.sessionID, {
                        type: "retry",
 diff --git a/packages/opencode/src/session/prompt.ts b/packages/opencode/src/session/prompt.ts
-index 8facf7aba7ee08bcd598f5d9090b4d9706f8325d..5cd04ec12ae870d6ae8411b5a941afc5627e581a 100644
+index 8facf7aba7..71e23720f5 100644
 --- a/packages/opencode/src/session/prompt.ts
 +++ b/packages/opencode/src/session/prompt.ts
-@@ -1476,6 +1476,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+@@ -41,13 +41,14 @@ import { TaskTool } from "@/tool/task"
+ import { Tool } from "@/tool/tool"
+ import { Permission } from "@/permission"
+ import { SessionStatus } from "./status"
++import { scheduledTurns, type ScheduledMember } from "./scheduled-turn"
+ import { LLM } from "./llm"
+ import { Shell } from "@/shell/shell"
+ import { AppFileSystem } from "@/filesystem"
+ import { Truncate } from "@/tool/truncate"
+ import { decodeDataUrl } from "@/util/data-url"
+ import { Process } from "@/util/process"
+-import { Cause, Effect, Exit, Layer, Option, Scope, ServiceMap } from "effect"
++import { Cause, Effect, Exit, Layer, Option, Scope, Semaphore, ServiceMap } from "effect"
+ import { InstanceState } from "@/effect/instance-state"
+ import { makeRuntime } from "@/effect/run-service"
+
+@@ -67,13 +68,35 @@ const STRUCTURED_OUTPUT_SYSTEM_PROMPT = `IMPORTANT: The user has requested struc
+ export namespace SessionPrompt {
+   const log = Log.create({ service: "session.prompt" })
+
++  // History is shared even when a request is routed to a different directory.
++  // Fence admissions process-wide by session ID while keeping runners local.
++  type Admission = { semaphore: Semaphore.Semaphore; revision: number; clients: number; operations: number }
++  const admissions = new Map<SessionID, Admission>()
++  // Register API calls synchronously, before the Effect runtime dispatches them.
++  const incoming = new Map<SessionID, number>()
++  async function withIncomingTurn<T>(sessionID: SessionID, run: () => Promise<T>): Promise<T> {
++    incoming.set(sessionID, (incoming.get(sessionID) ?? 0) + 1)
++    try {
++      return await run()
++    } finally {
++      const remaining = (incoming.get(sessionID) ?? 1) - 1
++      if (remaining) incoming.set(sessionID, remaining)
++      else incoming.delete(sessionID)
++    }
++  }
++
+   export interface Interface {
+     readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
+     readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
++    readonly cancelTurn: (sessionID: SessionID, messageID: MessageID) => Effect.Effect<Runner.TurnCancellation>
++    readonly discardEmpty: (input: Session.DiscardEmptyInput) => Effect.Effect<boolean>
+     readonly prompt: (input: PromptInput) => Effect.Effect<MessageV2.WithParts>
++    readonly schedule: (input: ScheduledPromptInput) => Effect.Effect<boolean>
++    readonly linkedPrompt: (input: ScheduledPromptInput, parent: ScheduledMember, signal: AbortSignal) => Effect.Effect<MessageV2.WithParts>
+     readonly loop: (input: z.infer<typeof LoopInput>) => Effect.Effect<MessageV2.WithParts>
+     readonly shell: (input: ShellInput) => Effect.Effect<MessageV2.WithParts>
+     readonly command: (input: CommandInput) => Effect.Effect<MessageV2.WithParts>
++    readonly summarize: (input: SummarizeInput) => Effect.Effect<void>
+     readonly resolvePromptParts: (template: string) => Effect.Effect<PromptInput["parts"]>
+   }
+
+@@ -102,56 +125,109 @@ export namespace SessionPrompt {
+       const scope = yield* Scope.Scope
+       const instruction = yield* Instruction.Service
+
++      type Entry = {
++        runner: Runner<MessageV2.WithParts>
++        admission: Admission
++        users: number
++      }
++
++      const retire = (runners: Map<SessionID, Entry>, sessionID: SessionID, entry: Entry) => {
++        if (runners.get(sessionID) !== entry) return
++        runners.delete(sessionID)
++        if (--entry.admission.clients === 0) admissions.delete(sessionID)
++      }
++
+       const state = yield* InstanceState.make(
+         Effect.fn("SessionPrompt.state")(function* () {
+-          const runners = new Map<string, Runner<MessageV2.WithParts>>()
++          const runners = new Map<SessionID, Entry>()
+           yield* Effect.addFinalizer(
+             Effect.fnUntraced(function* () {
+-              yield* Effect.forEach(runners.values(), (r) => r.cancel, { concurrency: "unbounded", discard: true })
+-              runners.clear()
++              yield* Effect.forEach(runners.values(), ({ runner }) => runner.cancel, {
++                concurrency: "unbounded",
++                discard: true,
++              })
++              for (const [id, entry] of runners) retire(runners, id, entry)
+             }),
+           )
+           return { runners }
+         }),
+       )
+
+-      const getRunner = (runners: Map<string, Runner<MessageV2.WithParts>>, sessionID: SessionID) => {
+-        const existing = runners.get(sessionID)
+-        if (existing) return existing
+-        const runner = Runner.make<MessageV2.WithParts>(scope, {
+-          onIdle: Effect.gen(function* () {
+-            runners.delete(sessionID)
+-            yield* status.set(sessionID, { type: "idle" })
+-          }),
+-          onBusy: status.set(sessionID, { type: "busy" }),
+-          onInterrupt: lastAssistant(sessionID),
+-          busy: () => {
+-            throw new Session.BusyError(sessionID)
+-          },
++      const withRunner = <A, E, R>(sessionID: SessionID, use: (entry: Entry) => Effect.Effect<A, E, R>) =>
++        Effect.gen(function* () {
++          const { runners } = yield* InstanceState.get(state)
++          return yield* Effect.acquireUseRelease(
++            Effect.sync(() => {
++              const existing = runners.get(sessionID)
++              if (existing) {
++                existing.users++
++                existing.admission.operations++
++                return existing
++              }
++              const admission = admissions.get(sessionID) ?? {
++                semaphore: Semaphore.makeUnsafe(1), revision: 0, clients: 0, operations: 0,
++              }
++              admissions.set(sessionID, admission)
++              admission.clients++
++              admission.operations++
++              const entry: Entry = {
++                admission,
++                users: 1,
++                runner: Runner.make<MessageV2.WithParts>(scope, {
++                  onIdle: Effect.gen(function* () {
++                    yield* status.set(sessionID, { type: "idle" })
++                    if (!entry.users) retire(runners, sessionID, entry)
++                  }),
++                  onBusy: status.set(sessionID, { type: "busy" }),
++                  onInterrupt: lastAssistant(sessionID),
++                  busy: () => {
++                    throw new Session.BusyError(sessionID)
++                  },
++                }),
++              }
++              runners.set(sessionID, entry)
++              return entry
++            }),
++            use,
++            (entry) => Effect.sync(() => {
++              entry.admission.operations--
++              if (--entry.users === 0 && !entry.runner.busy) retire(runners, sessionID, entry)
++            }),
++          )
+         })
+-        runners.set(sessionID, runner)
+-        return runner
+-      }
+
+       const assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError> = Effect.fn(
+         "SessionPrompt.assertNotBusy",
+       )(function* (sessionID: SessionID) {
+         const s = yield* InstanceState.get(state)
+-        const runner = s.runners.get(sessionID)
++        const runner = s.runners.get(sessionID)?.runner
+         if (runner?.busy) throw new Session.BusyError(sessionID)
+       })
+
+       const cancel = Effect.fn("SessionPrompt.cancel")(function* (sessionID: SessionID) {
+         log.info("cancel", { sessionID })
+-        const s = yield* InstanceState.get(state)
+-        const runner = s.runners.get(sessionID)
+-        if (!runner || !runner.busy) {
+-          yield* status.set(sessionID, { type: "idle" })
+-          return
+-        }
+-        yield* runner.cancel
++        yield* withRunner(sessionID, ({ admission, runner }) => admission.semaphore.withPermit(
++          Effect.suspend(() => runner.busy ? runner.cancel : status.set(sessionID, { type: "idle" })),
++        ))
+       })
+
++      const cancelTurn = Effect.fn("SessionPrompt.cancelTurn")(function* (sessionID: SessionID, messageID: MessageID) {
++        return yield* withRunner(sessionID, ({ admission, runner }) =>
++          admission.semaphore.withPermit(Effect.uninterruptible(Effect.suspend(() =>
++            runner.cancelTurn(`${messageID}:${admission.revision}`),
++          ))),
++        )
++      })
++
++      const discardEmpty: Interface["discardEmpty"] = (input) =>
++        withRunner(input.sessionID, ({ admission, runner }) =>
++          // Recheck inside SQLite, after configuration and workspace have resolved.
++          admission.semaphore.withPermit(sessions.discardEmpty(input, () =>
++            admission.operations === 1 && admission.clients === 1 && !runner.busy &&
++            !incoming.has(input.sessionID) && !scheduledTurns.member(input.sessionID),
++          )),
++        )
++
+       const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
+         const ctx = yield* InstanceState.context
+         const parts: PromptInput["parts"] = [{ type: "text", text: template }]
+@@ -430,6 +506,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+                 tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+                 ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
+               }),
++              { signal: options.abortSignal },
+             ),
+         })
+
+@@ -639,8 +716,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+                   permission.ask({
+                     ...req,
+                     sessionID,
++                    tool: { messageID: assistantMessage.id, callID: part.callID },
+                     ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
+                   }),
++                  { signal },
+                 )
+               },
+             })
+@@ -946,7 +1025,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+         return yield* provider.defaultModel()
+       })
+
+-      const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (input: PromptInput) {
++      const prepareUserMessage = Effect.fn("SessionPrompt.prepareUserMessage")(function* (input: PromptInput) {
+         const agentName = input.agent || (yield* agents.defaultAgent())
+         const ag = yield* agents.get(agentName)
+         if (!ag) {
+@@ -1296,32 +1375,100 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+           })
+         })
+
+-        yield* sessions.updateMessage(info)
+-        for (const part of parts) yield* sessions.updatePart(part)
+-
+         return { info, parts }
+       }, Effect.scoped)
+
+-      const prompt: (input: PromptInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.prompt")(
+-        function* (input: PromptInput) {
+-          const session = yield* sessions.get(input.sessionID)
+-          yield* Effect.promise(() => SessionRevert.cleanup(session))
+-          const message = yield* createUserMessage(input)
+-          yield* sessions.touch(input.sessionID)
++      const promptTurn = Effect.fn("SessionPrompt.prompt")(function* (
++        input: PromptInput,
++        member?: ScheduledMember,
++        signal?: AbortSignal,
++      ) {
++          const sessionID = input.sessionID
++          return yield* withRunner(sessionID, ({ admission, runner }) => Effect.gen(function* () {
++            const previous = yield* sessions.get(sessionID)
++            if (signal?.aborted || !scheduledTurns.maySubmit(sessionID, member)) throw new Session.BusyError(sessionID)
++            if (previous.revert) {
++              // Preparation can inherit its model from the last retained user.
++              yield* admission.semaphore.withPermit(Effect.gen(function* () {
++                if (signal?.aborted || !scheduledTurns.maySubmit(sessionID, member)) throw new Session.BusyError(sessionID)
++                const session = yield* sessions.get(sessionID)
++                if (!session.revert) return
++                admission.revision++
++                yield* Effect.promise(() => SessionRevert.cleanup(session))
++              }))
++            }
++            const message = yield* prepareUserMessage(input)
++            return yield* admission.semaphore.withPermit(Effect.gen(function* () {
++              if (signal?.aborted || !scheduledTurns.maySubmit(sessionID, member)) throw new Session.BusyError(sessionID)
++              // A shared runner can advance to the newly written user message.
++              // Withdraw exact ownership before making that message visible.
++              const revision = ++admission.revision
++              const session = yield* sessions.get(sessionID)
++              const owned = member || (input.messageID && !input.noReply && !previous.revert &&
++                MessageV2.page({ sessionID, limit: 1 }).items.length === 0)
++              yield* Effect.promise(() => SessionRevert.cleanup(session))
++              yield* sessions.updateMessage(message.info)
++              for (const part of message.parts) yield* sessions.updatePart(part)
++              yield* sessions.touch(sessionID)
++
++              const permissions: Permission.Ruleset = []
++              for (const [t, enabled] of Object.entries(input.tools ?? {})) {
++                permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
++              }
++              if (permissions.length > 0) {
++                session.permission = permissions
++                yield* sessions.setPermission({ sessionID, permission: permissions })
++              }
+
+-          const permissions: Permission.Ruleset = []
+-          for (const [t, enabled] of Object.entries(input.tools ?? {})) {
+-            permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
+-          }
+-          if (permissions.length > 0) {
+-            session.permission = permissions
+-            yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
+-          }
++              if (input.noReply === true) return Effect.succeed(message)
++              return yield* runner.admitRun(runLoop(sessionID), owned ? `${message.info.id}:${revision}` : undefined)
++            })).pipe(Effect.flatten)
++          }))
++      })
+
+-          if (input.noReply === true) return message
+-          return yield* loop({ sessionID: input.sessionID })
+-        },
+-      )
++      const prompt: Interface["prompt"] = (input) => promptTurn(input)
++
++      const schedule: Interface["schedule"] = Effect.fn("SessionPrompt.schedule")(function* (input: ScheduledPromptInput) {
++        const { sessionID, messageID } = input
++        const context = yield* InstanceState.context
++        const services = yield* Effect.services()
++        return yield* withRunner(sessionID, ({ admission, runner }) =>
++          admission.semaphore.withPermit(Effect.gen(function* () {
++            const session = yield* sessions.get(sessionID)
++            if (admission.operations !== 1 || runner.busy || session.revert ||
++                MessageV2.page({ sessionID, limit: 1 }).items.length) return false
++            const member = scheduledTurns.start(sessionID, messageID, () => {
++              Instance.restore(context, () => Effect.runForkWith(services)(cancelTurn(sessionID, messageID).pipe(
++                Effect.catchCause((cause) => Effect.sync(() => log.error("scheduled turn expiration", { sessionID, cause }))),
++              )))
++            })
++            if (!member) return false
++            yield* promptTurn(input, member).pipe(
++              Effect.catchCause((cause) => Effect.sync(() => log.error("scheduled prompt failed", { sessionID, cause }))),
++              Effect.ensuring(Effect.sync(member.finished)),
++              Effect.forkIn(scope),
++            )
++            return true
++          })),
++        )
++      })
++
++      const linkedPrompt: Interface["linkedPrompt"] = Effect.fn("SessionPrompt.linkedPrompt")(function* (
++        input: ScheduledPromptInput,
++        parent: ScheduledMember,
++        signal: AbortSignal,
++      ) {
++        const { sessionID, messageID } = input
++        const member = yield* withRunner(sessionID, ({ admission, runner }) =>
++          admission.semaphore.withPermit(Effect.gen(function* () {
++            const session = yield* sessions.get(sessionID)
++            if (signal.aborted || session.parentID !== parent.sessionID || admission.operations !== 1 || runner.busy) return
++            return scheduledTurns.link(parent, sessionID, messageID)
++          })),
++        )
++        if (!member) throw new Session.BusyError(sessionID)
++        return yield* promptTurn(input, member, signal).pipe(Effect.ensuring(Effect.sync(member.finished)))
++      })
+
+       const lastAssistant = (sessionID: SessionID) =>
+         Effect.promise(async () => {
+@@ -1476,6 +1623,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                    })
                  }
- 
+
 +                // Ultrawork (discussions/023): let plugins rewrite the final tool
 +                // map before it reaches the model (progressive tool disclosure).
 +                // Fired per step, so the disclosed set can grow within a turn.
@@ -1437,8 +1789,155 @@ index 8facf7aba7ee08bcd598f5d9090b4d9706f8325d..5cd04ec12ae870d6ae8411b5a941afc5
 +                )
 +
                  if (step === 1) SessionSummary.summarize({ sessionID, messageID: lastUser.id })
- 
+
                  if (step > 1 && lastFinished) {
+@@ -1567,20 +1728,44 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+       const loop: (input: z.infer<typeof LoopInput>) => Effect.Effect<MessageV2.WithParts> = Effect.fn(
+         "SessionPrompt.loop",
+       )(function* (input: z.infer<typeof LoopInput>) {
+-        const s = yield* InstanceState.get(state)
+-        const runner = getRunner(s.runners, input.sessionID)
+-        return yield* runner.ensureRunning(runLoop(input.sessionID))
++        return yield* withRunner(input.sessionID, ({ admission, runner }) =>
++          admission.semaphore.withPermit(Effect.suspend(() => {
++            if (!scheduledTurns.maySubmit(input.sessionID)) throw new Session.BusyError(input.sessionID)
++            if (!runner.busy) admission.revision++
++            return runner.admitRun(runLoop(input.sessionID))
++          })).pipe(Effect.flatten),
++        )
+       })
+
+       const shell: (input: ShellInput) => Effect.Effect<MessageV2.WithParts> = Effect.fn("SessionPrompt.shell")(
+         function* (input: ShellInput) {
+-          const s = yield* InstanceState.get(state)
+-          const runner = getRunner(s.runners, input.sessionID)
+-          return yield* runner.startShell((signal) => shellImpl(input, signal))
++          return yield* withRunner(input.sessionID, ({ admission, runner }) =>
++            admission.semaphore.withPermit(Effect.suspend(() => {
++              if (!scheduledTurns.maySubmit(input.sessionID)) throw new Session.BusyError(input.sessionID)
++              if (!runner.busy) admission.revision++
++              return runner.admitShell((signal) => shellImpl(input, signal))
++            })).pipe(Effect.flatten),
++          )
+         },
+       )
+
+-      const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
++      const summarize: Interface["summarize"] = Effect.fn("SessionPrompt.summarize")(function* ({ sessionID, model, auto }: SummarizeInput) {
++        yield* withRunner(sessionID, ({ admission, runner }) =>
++          admission.semaphore.withPermit(Effect.gen(function* () {
++            if (!scheduledTurns.maySubmit(sessionID)) throw new Session.BusyError(sessionID)
++            admission.revision++
++            const session = yield* sessions.get(sessionID)
++            yield* Effect.promise(() => SessionRevert.cleanup(session))
++            const messages = yield* sessions.messages({ sessionID })
++            const lastUser = messages.findLast(({ info }) => info.role === "user")?.info
++            const agent = (lastUser?.role === "user" && lastUser.agent) || (yield* agents.defaultAgent())
++            yield* compaction.create({ sessionID, agent, model, auto })
++            return yield* runner.admitRun(runLoop(sessionID))
++          })).pipe(Effect.flatten),
++        )
++      })
++
++      const commandTurn = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
+         log.info("command", input)
+         const cmd = yield* commands.get(input.command)
+         if (!cmd) {
+@@ -1696,13 +1881,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+         return result
+       })
+
++      const command: Interface["command"] = (input) => withRunner(input.sessionID, () => commandTurn(input))
++
+       return Service.of({
+         assertNotBusy,
+         cancel,
++        cancelTurn,
++        discardEmpty,
+         prompt,
++        schedule,
++        linkedPrompt,
+         loop,
+         shell,
+         command,
++        summarize,
+         resolvePromptParts,
+       })
+     }),
+@@ -1738,6 +1930,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+     return runPromise((svc) => svc.assertNotBusy(SessionID.zod.parse(sessionID)))
+   }
+
++  export async function discardEmpty(input: Session.DiscardEmptyInput): Promise<boolean> {
++    return runPromise((svc) => svc.discardEmpty(input))
++  }
++
+   export const PromptInput = z.object({
+     sessionID: SessionID.zod,
+     messageID: MessageID.zod.optional(),
+@@ -1805,8 +2001,19 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+   })
+   export type PromptInput = z.infer<typeof PromptInput>
+
++  export const ScheduledPromptInput = PromptInput.extend({ messageID: MessageID.zod, noReply: z.literal(false).optional() })
++  export type ScheduledPromptInput = z.infer<typeof ScheduledPromptInput>
++
+   export async function prompt(input: PromptInput) {
+-    return runPromise((svc) => svc.prompt(PromptInput.parse(input)))
++    return withIncomingTurn(input.sessionID, () => runPromise((svc) => svc.prompt(PromptInput.parse(input))))
++  }
++
++  export async function schedule(input: ScheduledPromptInput): Promise<boolean> {
++    return withIncomingTurn(input.sessionID, () => runPromise((svc) => svc.schedule(ScheduledPromptInput.parse(input))))
++  }
++
++  export async function linkedPrompt(input: ScheduledPromptInput, parent: ScheduledMember, signal: AbortSignal) {
++    return runPromise((svc) => svc.linkedPrompt(ScheduledPromptInput.parse(input), parent, signal))
+   }
+
+   export async function resolvePromptParts(template: string) {
+@@ -1817,6 +2024,23 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+     return runPromise((svc) => svc.cancel(SessionID.zod.parse(sessionID)))
+   }
+
++  export const CancelTurnInput = z.object({ messageID: MessageID.zod })
++
++  export async function cancelTurn(sessionID: SessionID, messageID: MessageID) {
++    return runPromise((svc) => svc.cancelTurn(SessionID.zod.parse(sessionID), MessageID.zod.parse(messageID)))
++  }
++
++  export const SummarizeInput = z.object({
++    sessionID: SessionID.zod,
++    model: z.object({ providerID: ProviderID.zod, modelID: ModelID.zod }),
++    auto: z.boolean(),
++  })
++  export type SummarizeInput = z.infer<typeof SummarizeInput>
++
++  export async function summarize(input: SummarizeInput): Promise<void> {
++    return runPromise((svc) => svc.summarize(SummarizeInput.parse(input)))
++  }
++
+   export const LoopInput = z.object({
+     sessionID: SessionID.zod,
+   })
+@@ -1840,7 +2064,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+   export type ShellInput = z.infer<typeof ShellInput>
+
+   export async function shell(input: ShellInput) {
+-    return runPromise((svc) => svc.shell(ShellInput.parse(input)))
++    return withIncomingTurn(input.sessionID, () => runPromise((svc) => svc.shell(ShellInput.parse(input))))
+   }
+
+   export const CommandInput = z.object({
+@@ -1867,7 +2091,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
+   export type CommandInput = z.infer<typeof CommandInput>
+
+   export async function command(input: CommandInput) {
+-    return runPromise((svc) => svc.command(CommandInput.parse(input)))
++    return withIncomingTurn(input.sessionID, () => runPromise((svc) => svc.command(CommandInput.parse(input))))
+   }
+
+   /** @internal Exported for testing */
 diff --git a/packages/opencode/src/session/retry.ts b/packages/opencode/src/session/retry.ts
 index ec1116da0bb411426caf6d3445d6abea5dcd1d9d..66f2d965d11adf9b3a4152d2fdd7cb9906d17a21 100644
 --- a/packages/opencode/src/session/retry.ts

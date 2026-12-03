@@ -3,11 +3,10 @@ import { $ } from "bun"
 import path from "path"
 import { verifySidecarFreshness, writeSidecarMetadata } from "./sidecar-metadata"
 import { saveHash } from "./build-hash"
-import { readdirSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { createBuildProbeEnvironment } from "./build-probe-env"
 import { captureVendorDependencies, installVendorDependencies } from "./vendor-dependencies"
-import { ensureVendorPatches } from "./vendor-patches"
+import { ensureVendorPatches, vendorPatchFiles } from "./vendor-patches"
 
 const rootDir = path.resolve(import.meta.dir, "..")
 const opencodeDir = path.join(rootDir, "vendor/opencode/packages/opencode")
@@ -54,30 +53,24 @@ const check = process.argv.includes("--check")
 if (check && force) throw new Error("--check cannot be combined with --force")
 console.log(`${check ? "Checking" : "Building"} OpenCode sidecar for target: ${tauriTarget}`)
 
-// Check the complete cumulative patch, including dependency pins added after
-// an earlier source patch was applied. A single source sentinel cannot do this.
 const vendorDir = path.join(rootDir, "vendor/opencode")
-const patchFile = path.join(rootDir, "patches/vendor-opencode-config-fix.patch")
+const patches = check ? vendorPatchFiles(rootDir) : ensureVendorPatches(rootDir)
 if (check) {
-  // Unlike a build, --check must not apply patches or install dependencies.
-  // A clean/uninitialized checkout needs the normal build path first.
-  const patchDir = path.join(rootDir, "patches")
-  const patches = readdirSync(patchDir).filter((file) => /^vendor-opencode-.*\.patch$/.test(file)).sort()
-  if (!patches.includes("vendor-opencode-config-fix.patch")) throw new Error("Missing canonical vendor patch; rebuild sidecars after restoring it")
+  // Verify every applied patch without changing the working tree.
   const location = spawnSync("git", ["rev-parse", "--is-inside-work-tree", "--show-prefix"], { cwd: vendorDir, encoding: "utf8", windowsHide: true })
   const [inside, prefix] = location.stdout?.split(/\r?\n/) ?? []
   if (location.status !== 0 || inside !== "true" || prefix !== "") throw new Error("vendor/opencode must be an initialized Git working tree before checking sidecar freshness")
   for (const patch of patches) {
-    const result = spawnSync("git", ["apply", "--reverse", "--check", "--", path.join(patchDir, patch)], { cwd: vendorDir, encoding: "utf8", windowsHide: true })
-    if (result.status !== 0) throw new Error(`Vendor patch is not fully applied: ${patch}. Run the normal sidecar build before packaging.`)
+    const result = spawnSync("git", ["apply", "--reverse", "--check", "--", patch], { cwd: vendorDir, encoding: "utf8", windowsHide: true })
+    if (result.status !== 0) throw new Error(`Vendor patch is not fully applied: ${path.basename(patch)}. Run the normal sidecar build before packaging.`)
   }
-} else ensureVendorPatches(rootDir)
+}
 
 const binaryName = `opencode-${targetInfo.bunTarget}`
 const binarySuffix = targetInfo.exe ? ".exe" : ""
 const binaryPath = path.join(opencodeDir, `dist/${binaryName}/bin/opencode${binarySuffix}`)
 
-// Incremental build: hash submodule commit + patch file to detect changes.
+// Incremental build: hash the submodule commit and all patches.
 // This avoids re-hashing the entire vendor source tree (which is large).
 const targetName = `opencode-server-${tauriTarget}${binarySuffix}`
 const targetPath = path.join(tauriBinDir, targetName)
@@ -89,9 +82,12 @@ const computeOpencodeHash = async () => {
   // Include submodule HEAD commit
   const submoduleHead = await $`cd ${vendorDir} && git rev-parse HEAD`.text()
   hasher.update(submoduleHead.trim())
-  // Include patch file content
-  const patchContent = await Bun.file(patchFile).arrayBuffer().catch(() => new ArrayBuffer(0))
-  hasher.update(patchContent)
+  // Include each patch's relative identity and content in application order.
+  for (const patch of patches) {
+    const content = await Bun.file(patch).arrayBuffer()
+    const digest = new Bun.CryptoHasher("sha256").update(content).digest("hex")
+    hasher.update(JSON.stringify([path.basename(patch), digest]))
+  }
   // Include build script itself (in case build logic changes)
   hasher.update(await Bun.file(import.meta.path).arrayBuffer())
   hasher.update(await Bun.file(path.join(rootDir, "scripts/build-probe-env.ts")).arrayBuffer())

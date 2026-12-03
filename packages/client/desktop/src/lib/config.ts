@@ -1,4 +1,5 @@
 import { opencodeBaseUrl } from "./sidecar-ports"
+import { isNativeDesktop } from "./desktop-runtime"
 import type { Language } from "./i18n-translations"
 
 /** Stored `apiBaseUrl` meaning "whatever port the host actually bound". */
@@ -38,13 +39,11 @@ export interface AppConfig {
 /**
  * Turn a stored `apiBaseUrl` into the URL to actually call.
  *
- * In dev everything goes through the Vite proxy (relative URLs), so an explicit
- * override is ignored there — exactly as before this became configurable. The
- * proxy target is baked into vite.config.ts and Vite starts before the sidecars,
- * so it could not honour a runtime port anyway.
+ * Browser fixtures and native dev in managed mode use the Vite proxy. A native
+ * custom profile goes directly to the selected OpenCode server in any build.
  */
 export function resolveApiBaseUrl(apiBaseUrl: string): string {
-  if (import.meta.env.DEV) return ""
+  if (import.meta.env.DEV && (isAutoApiBaseUrl(apiBaseUrl) || !isNativeDesktop())) return ""
   return apiBaseUrl === AUTO_API_BASE_URL ? opencodeBaseUrl() : apiBaseUrl
 }
 
@@ -121,9 +120,11 @@ export class ConfigStorage {
     return DEFAULT_CONFIG
   }
 
-  static save(config: AppConfig): void {
+  static save(config: AppConfig, persistConnection = true): void {
     try {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(config))
+      const { apiBaseUrl, apiUsername, apiPassword, ...preferences } = config
+      const stored = persistConnection ? { ...preferences, apiBaseUrl, apiUsername, apiPassword } : preferences
+      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(stored))
     } catch (err) {
       console.error("Failed to save config:", err)
     }

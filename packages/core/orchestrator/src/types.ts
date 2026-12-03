@@ -106,6 +106,13 @@ export interface GovernanceOptions {
   defaultTimeoutMs?: number
 }
 
+export interface OwnedChildTurn {
+  messageId: string
+  begin(): boolean
+  acceptsInteractions(): boolean
+  stop(): Promise<void>
+}
+
 export interface SpawnOptions {
   agentId: string
   /** Full prompt for the child turn (recipe layer appends the artifact contract first). */
@@ -124,6 +131,8 @@ export interface SpawnOptions {
   /** opencode children: initial session title. */
   title?: string
   signal?: AbortSignal
+  /** Required admission work before the child sends its first prompt. */
+  beforePrompt?: (sessionId: string, deadlineAt: number) => Promise<OwnedChildTurn | undefined>
   /**
    * Subscribed to the child session immediately after createSession — before
    * the first prompt — so no early event (e.g. permission.asked) is lost.

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react"
-import { useParams, useLocation, useNavigate } from "react-router-dom"
+import { Link, useParams, useLocation, useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 import { TopBar } from "@/components/layout/top-bar"
 import { handleDrag } from "@/components/layout/drag-region"
@@ -19,6 +19,7 @@ import { ChatInput, MessageList, ModelSelector, AgentSelector, AgentAvatar } fro
 import { useConnector } from "@/lib/sse-context"
 import { useAttachments } from "@/lib/use-attachments"
 import { useScreenshot } from "@/lib/use-screenshot"
+import { useChatSchedule } from "@/lib/use-chat-schedule"
 import { ExecutionStatus } from "@/components/chat/execution-status"
 import { PermissionDock } from "@/components/chat/permission-dock"
 import { QuestionDock } from "@/components/chat/question-dock"
@@ -29,7 +30,7 @@ import { useTeamSessions } from "@/lib/team-sessions-context"
 import { buildLeaderSystemPrompt } from "@/lib/team-leader-prompt"
 import { isACPAgentId } from "@agent/connector"
 import { cn } from "@/lib/utils"
-import { PanelRight, Crown, ArrowDown } from "lucide-react"
+import { PanelRight, Crown, ArrowDown, CalendarClock } from "lucide-react"
 import { PlanPanel, ArtifactsPanel, WorkspacePanel, ArtifactPreview, TeamHeader } from "@/components/session"
 import { RightSidebarSection } from "@/components/session/right-sidebar-section"
 import { UnreadBadge } from "@/components/ui/unread-badge"
@@ -39,6 +40,7 @@ import { formatDateTime } from "@/lib/format-time"
 import { useMarkReadWhileOpen } from "@/lib/use-unread"
 import type { Attachment } from "@/lib/attachments"
 import { sessionDraftKey, useDraftBucket, useDraftDispatch } from "@/lib/draft-context"
+import { SCHEDULED_TASKS_PATH } from "@/lib/scheduling-client"
 
 export function SessionPage() {
   const { id } = useParams()
@@ -79,6 +81,7 @@ export function SessionPage() {
   const { agents, getSessionAgentId } = useAgents()
   const teamEntry = entryOf(id)
   const waitingForSessionType = teamLoading && !teamEntry
+  const receivingAgentId = teamEntry?.leaderAgentId ?? getSessionAgentId(id)
   // Whether THIS session can own delegates (→ render the DelegateDock). opencode
   // single-agent sessions deny `orchestrator_*` (can't delegate); only Team
   // Leaders do. ACP sessions can delegate when their agent has orchestratorMcp on
@@ -88,14 +91,18 @@ export function SessionPage() {
   // child-permission relay). Cross-team leakage is now prevented at the row level
   // by `ownerSessionId` scoping in the dock (discussions/022 §8.5); this gate just
   // keeps the dock off non-delegating sessions.
-  const canShowDelegates = !!teamEntry || isACPAgentId(getSessionAgentId(id))
+  const canShowDelegates = !!teamEntry || isACPAgentId(receivingAgentId)
 
   // Capability-gated UI (ADR-030 D-5): model override only where supported.
   const connector = useConnector()
   const supportsModel = connector.capabilitiesOf(id).model
 
   // Read navigation state once per session change
-  const navState = location.state as { sending?: boolean; messageText?: string } | null
+  const navState = location.state as {
+    sending?: boolean; messageText?: string
+    scheduledJobId?: string; scheduledPending?: boolean; scheduledSessionId?: string
+  } | null
+  const openedFromSchedule = !!id && navState?.scheduledSessionId === id
 
   // opencode leaders carry the orchestration instructions on EVERY turn
   // (promptAsync system append) plus the built-in task deny (017 拍板 #2).
@@ -160,12 +167,9 @@ export function SessionPage() {
     replyPermission,
     replyQuestion,
     rejectQuestion,
-  } = useSessionPermission(id, isAgentActive)
+  } = useSessionPermission(id, isAgentActive, openedFromSchedule && navState.scheduledPending === true)
 
-  // Delegate activity + relayed child permissions. Held HERE, not inside the dock:
-  // the maximized preview re-parents the dock, and a remount would silently drop
-  // every pending child permission (the delegate SSE snapshot replays delegates but
-  // not pending permission requests) — stranding the child until it timed out.
+  // Keep delegate activity and child prompts mounted while the preview moves the dock.
   const delegateRows = useDelegateRows(id, workspacePath)
 
   // --- Scroll management hook ---
@@ -216,6 +220,17 @@ export function SessionPage() {
     }),
     [attach.items, attach.add, attach.addPaths, attach.remove, attach.blocker, attach.checking, backendAcceptsAttachments, shot],
   )
+  const scheduleWorkspace = teamEntry?.workspace ?? session?.directory
+  const chatSchedule = useChatSchedule({
+    text: input,
+    workspace: scheduleWorkspace,
+    agentId: receivingAgentId,
+    mode: teamEntry ? { kind: "team", memberIds: teamEntry.members } : { kind: "single" },
+    model: supportsModel && !isACPAgentId(receivingAgentId) ? currentModel || undefined : undefined,
+    sourceKey: draftKey,
+    available: Boolean(id && scheduleWorkspace) && !waitingForSessionType && !isAgentActive && !preparing &&
+      !pendingQuestion && !pendingPermission && !attach.blocker && !attach.checking && attach.items.length === 0,
+  })
 
   // Artifacts (ADR-048 D5): derived at session level, not inside the sidebar
   // panel, because the unread badge and the preview's prev/next navigation both
@@ -297,6 +312,7 @@ export function SessionPage() {
     // pasting an image then hitting Enter immediately would otherwise sail straight past a
     // check that simply had not finished computing yet.
     if (attach.blocker || attach.checking || preparing) return
+    if (chatSchedule.openOnSend()) return
 
     // Pre-dispatch consent gate (ADR-057): if the only usable models are free Zen models and the
     // user hasn't opted in, offer the trial instead of dispatching (the server would otherwise
@@ -449,15 +465,8 @@ export function SessionPage() {
   // to click.
   const actionDocks = (
     <>
-      {/* Active delegates + relayed child permissions (ADR-031 ②). Scoping
-          (discussions/022 §8.5): (1) `canShowDelegates` keeps the dock off
-          non-delegating sessions; (2) `isAgentActive` hides it on idle/completed
-          sessions (a delegate call blocks its leader's turn, so a session with
-          running delegates is itself busy); (3) the dock filters rows by
-          `ownerSessionId === this session` — delegates are tagged with their
-          leader session (opencode via MCP `_meta`, ACP via per-session env), so
-          two teams in one workspace never cross-show, even simultaneously. */}
-      {canShowDelegates && isAgentActive && (
+      {/* The sidecar can restore a blocked child before the leader's busy status arrives. */}
+      {canShowDelegates && (isAgentActive || delegateRows.permissions.length > 0 || delegateRows.questions.length > 0) && (
         <div className="flex shrink-0 justify-center">
           <DelegateDock rows={delegateRows} />
         </div>
@@ -496,6 +505,7 @@ export function SessionPage() {
               value={input}
               onChange={setInput}
               onSend={handleSend}
+              scheduleAction={chatSchedule.openSuggestion}
               attachments={attachmentSlot}
               onStop={stopGeneration}
               placeholder={t(waitingForSessionType ? "session.restoringType" : "placeholder.reply")}
@@ -504,7 +514,7 @@ export function SessionPage() {
               variant="reply"
               // Team session → the leader is the receiving backend; otherwise the
               // session binding. Rationale + matrix: lib/command-menu.ts.
-              commandsEnabled={commandsAvailableFor(teamEntry?.leaderAgentId ?? getSessionAgentId(id))}
+              commandsEnabled={commandsAvailableFor(receivingAgentId)}
               leftSlot={
                 <div className="flex items-center gap-1">
                   {teamEntry ? (
@@ -597,6 +607,11 @@ export function SessionPage() {
         >
           {/* Header */}
           <TopBar title={session?.title || teamEntry?.title || t("session.newChat")}>
+            {openedFromSchedule && <Link
+              to={{ pathname: SCHEDULED_TASKS_PATH, search: navState.scheduledJobId ? new URLSearchParams({ jobId: navState.scheduledJobId }).toString() : undefined }}
+              aria-label={t("schedule.backToHistory")} title={t("schedule.backToHistory")}
+              className="flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+            ><CalendarClock className="size-4" /></Link>}
             <button
               onClick={handleToggleRight}
               aria-label={t("aria.toggleSidebar")}

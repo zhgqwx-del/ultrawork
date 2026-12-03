@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef, useSyncExternalStore, type ComponentType, type ReactNode } from "react"
+import { useState, useEffect, useRef, type ComponentType, type ReactNode } from "react"
 import { toast } from "sonner"
-import { useNavigate, useLocation } from "react-router-dom"
+import { Link, useNavigate, useLocation } from "react-router-dom"
+import { ChevronRight } from "lucide-react"
 import { Settings, Shield, Cpu, Info, CheckCircle2, XCircle, Loader2, Globe, MessageSquare, Sparkles, ExternalLink, Server, Plus, RefreshCw, X, AlertCircle, Search, Terminal, Radio, ChevronDown, FileJson, Trash2, BookOpen, FolderOpen, Database, Bot, Package, Download, Wrench, AlertTriangle, SlidersHorizontal, Building2, Layers, Plug, FileText} from "lucide-react"
 import { TabsContent } from "@/components/ui/tabs"
 import { Toggle } from "@/components/ui/toggle"
@@ -10,14 +11,14 @@ import { AgentsSection } from "@/components/settings/agents-section"
 import { ChannelsSection } from "@/components/settings/channels-section"
 import { DingTalkIcon, FeishuIcon, WeComIcon } from "@/components/brand-icons"
 import { ModelsSection } from "@/components/settings/models-section"
+import { OpenCodeConnectionSettings } from "@/components/settings/opencode-connection-settings"
 import { SearchToolsSection } from "@/components/settings/search-tools-section"
 import { Logo } from "@/components/ui/logo"
 import { AddSourceDialog } from "@/components/knowledge/add-source-dialog"
 import { TopBar } from "@/components/layout/top-bar"
 import { useSidebar } from "@/components/layout/sidebar-context"
 import { useConfig } from "@/lib/config-context"
-import { isAutoApiBaseUrl, resolveApiBaseUrl } from "@/lib/config"
-import { sidecarPorts, sidecarPortsVersion, subscribeSidecarPorts } from "@/lib/sidecar-ports"
+import { sidecarPorts } from "@/lib/sidecar-ports"
 import { useI18n } from "@/lib/i18n-context"
 import { isMacOS, isWindows } from "@/lib/platform"
 import { useTheme } from "@/lib/theme-context"
@@ -43,6 +44,7 @@ import { openExternal } from "@/lib/external-url"
 import type { SkillSource, SkillItem } from "@/lib/use-skills"
 import { APP_VERSION } from "@/lib/app-version"
 import { OssLicensesView, LegalDocView, LegalEntryButton } from "@/components/settings/about-legal"
+import { SCHEDULED_TASKS_PATH } from "@/lib/scheduling-client"
 
 type SettingsSection = "general" | "models" | "privacy" | "capabilities" | "agents" | "services" | "tools" | "channels" | "knowledge" | "skills" | "about"
 
@@ -99,17 +101,9 @@ export function SettingsPage() {
   const navigate = useNavigate()
   const location = useLocation()
   const navState = location.state as { section?: SettingsSection; tab?: string } | null
-  const sectionFromState = navState?.section
-  const [activeSection, setActiveSection] = useState<SettingsSection>(sectionFromState || "general")
+  const activeSection = navState?.section ?? "general"
   const { t } = useI18n()
   const { getReturnPath } = useSidebar()
-
-  // Sync activeSection when navigating to /settings with a different section in state
-  useEffect(() => {
-    if (sectionFromState) {
-      setActiveSection(sectionFromState)
-    }
-  }, [sectionFromState])
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -131,7 +125,11 @@ export function SettingsPage() {
               {group.items.map((item) => (
                 <button
                   key={item.key}
-                  onClick={() => setActiveSection(item.key)}
+                  onClick={() => {
+                    if (activeSection === item.key) return
+                    // Closing a destination restores this location's selected section.
+                    void navigate(location, { replace: true, state: { ...navState, section: item.key } })
+                  }}
                   className={cn(
                     "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors",
                     activeSection === item.key
@@ -153,7 +151,7 @@ export function SettingsPage() {
             {activeSection === "general" && <GeneralSection />}
             {activeSection === "models" && <ModelsSection />}
             {activeSection === "privacy" && <PrivacySection />}
-            {activeSection === "capabilities" && <CapabilitiesSection />}
+            {activeSection === "capabilities" && <OpenCodeConnectionSettings />}
             {activeSection === "agents" && <AgentsSection />}
             {activeSection === "services" && <ServicesSection initialTab={navState?.tab} />}
             {activeSection === "tools" && <SearchToolsSection />}
@@ -175,7 +173,15 @@ function GeneralSection() {
 
   return (
     <div className="space-y-6">
-      <h2 className="text-lg font-semibold text-[var(--color-fg)]">{t("settingsPage.general")}</h2>
+      <div className="space-y-1">
+        <h2 className="text-lg font-semibold text-[var(--color-fg)]">{t("settingsPage.general")}</h2>
+        <Button asChild variant="link" size="sm" className="h-8 gap-1 px-0 underline">
+          <Link to={SCHEDULED_TASKS_PATH}>
+            {t("settingsPage.manageScheduledTasks")}
+            <ChevronRight aria-hidden="true" />
+          </Link>
+        </Button>
+      </div>
 
       {/* Theme */}
       <div className="space-y-2">
@@ -282,128 +288,6 @@ function PrivacySection() {
       <p className="text-sm text-[var(--color-fg-muted)]">{t("settingsPage.privacy.desc")}</p>
       <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-subtle)] p-6 text-center text-sm text-[var(--color-fg-muted)]">
         {t("placeholder.privacyComingSoon")}
-      </div>
-    </div>
-  )
-}
-
-function CapabilitiesSection() {
-  const { config, updateConfig } = useConfig()
-  const { t } = useI18n()
-  const [formData, setFormData] = useState(config)
-  const [testingConnection, setTestingConnection] = useState(false)
-  const [connectionStatus, setConnectionStatus] = useState<"idle" | "success" | "error">("idle")
-  const [connectionMessage, setConnectionMessage] = useState("")
-
-  useEffect(() => {
-    setFormData(config)
-  }, [config])
-
-  // In auto mode the port is picked per launch, so the field shows where opencode
-  // actually landed and is not editable. (Dev still routes through the Vite proxy —
-  // `resolveApiBaseUrl` returns "" there — but the port shown is the real one.)
-  // Subscribe rather than read once: a sidecar that loses a bind race moves, and a
-  // read-only field showing a port nobody is listening on is worse than no field.
-  useSyncExternalStore(subscribeSidecarPorts, sidecarPortsVersion)
-  const autoApiBaseUrl = isAutoApiBaseUrl(formData.apiBaseUrl)
-  const displayApiBaseUrl = `http://localhost:${sidecarPorts().opencode}`
-
-  const handleSave = () => {
-    updateConfig(formData)
-  }
-
-  const handleTestConnection = async () => {
-    setTestingConnection(true)
-    setConnectionStatus("idle")
-    try {
-      const url = `${resolveApiBaseUrl(formData.apiBaseUrl)}/global/health`
-      const response = await fetch(url, {
-        method: "GET",
-        headers: {
-          Authorization: `Basic ${btoa(`${formData.apiUsername || "opencode"}:${formData.apiPassword}`)}`,
-        },
-      })
-      if (response.ok) {
-        setConnectionStatus("success")
-        setConnectionMessage(t("connection.success"))
-      } else {
-        setConnectionStatus("error")
-        setConnectionMessage(`${t("connection.failed")}: ${response.status}`)
-      }
-    } catch (error) {
-      setConnectionStatus("error")
-      setConnectionMessage(`${t("connection.failed")}: ${error instanceof Error ? error.message : t("common.error")}`)
-    } finally {
-      setTestingConnection(false)
-    }
-  }
-
-  return (
-    <div className="space-y-6">
-      <h2 className="text-lg font-semibold text-[var(--color-fg)]">{t("settingsPage.capabilities.title")}</h2>
-
-      <div className="space-y-4">
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-[var(--color-fg)]">{t("connection.apiBaseUrl")}</label>
-          <input
-            type="text"
-            value={autoApiBaseUrl ? displayApiBaseUrl : formData.apiBaseUrl}
-            onChange={(e) => setFormData({ ...formData, apiBaseUrl: e.target.value })}
-            placeholder={t("connection.apiBaseUrl.placeholder")}
-            readOnly={autoApiBaseUrl}
-            aria-readonly={autoApiBaseUrl}
-            className={`w-full rounded-md border border-[var(--color-border)] px-3 py-2 text-sm text-[var(--color-fg)] placeholder:text-[var(--color-fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--color-ring)] ${
-              autoApiBaseUrl ? "cursor-default bg-[var(--color-bg-subtle)]" : "bg-[var(--color-bg)]"
-            }`}
-          />
-          <p className="text-xs text-[var(--color-fg-muted)]">
-            {autoApiBaseUrl ? t("connection.apiBaseUrl.auto") : t("connection.apiBaseUrl.description")}
-          </p>
-        </div>
-
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-[var(--color-fg)]">{t("connection.username")}</label>
-          <input
-            type="text"
-            value={formData.apiUsername || ""}
-            onChange={(e) => setFormData({ ...formData, apiUsername: e.target.value })}
-            placeholder={t("connection.username.placeholder")}
-            className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm text-[var(--color-fg)] placeholder:text-[var(--color-fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--color-ring)]"
-          />
-        </div>
-
-        <div className="space-y-2">
-          <label className="text-sm font-medium text-[var(--color-fg)]">{t("connection.password")}</label>
-          <input
-            type="password"
-            value={formData.apiPassword}
-            onChange={(e) => setFormData({ ...formData, apiPassword: e.target.value })}
-            placeholder={t("connection.password.placeholder")}
-            className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm text-[var(--color-fg)] placeholder:text-[var(--color-fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--color-ring)]"
-          />
-        </div>
-
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={handleTestConnection} disabled={testingConnection}>
-            {testingConnection && <Loader2 className="mr-2 size-4 animate-spin" />}
-            {testingConnection ? t("connection.testing") : t("connection.testConnection")}
-          </Button>
-          <Button onClick={handleSave}>{t("button.save")}</Button>
-        </div>
-
-        {connectionStatus !== "idle" && (
-          <div
-            className={cn(
-              "flex items-center gap-2 rounded-md p-3 text-sm",
-              connectionStatus === "success"
-                ? "bg-green-500/10 text-green-600 dark:text-green-400"
-                : "bg-red-500/10 text-red-600 dark:text-red-400"
-            )}
-          >
-            {connectionStatus === "success" ? <CheckCircle2 className="size-4" /> : <XCircle className="size-4" />}
-            <span>{connectionMessage}</span>
-          </div>
-        )}
       </div>
     </div>
   )

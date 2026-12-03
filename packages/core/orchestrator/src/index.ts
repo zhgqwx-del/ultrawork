@@ -9,6 +9,7 @@ export {
   type OrchestratorDeps,
   type OrchestratorEvent,
   type OrchestratorEventHandler,
+  type OwnedChildTurn,
   type PipelineRecipe,
   type RecipeStep,
   type RunStatus,
@@ -44,10 +45,13 @@ export {
 } from "./orchestrator"
 export {
   DelegateManager,
+  DelegateInteractionUnavailableError,
   DelegateRequestError,
   type DelegateEvent,
   type DelegateEventHandler,
   type DelegateManagerDeps,
+  type DelegateInteraction,
+  type DelegateInteractionReply,
   type DelegateRecord,
   type DelegateRequest,
   type DelegateResult,

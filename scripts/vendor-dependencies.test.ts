@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -193,6 +193,46 @@ unixTest("real build wrapper fails before compilation/cache export on stale lock
     expect(readFileSync(metadata).equals(goodMetadata)).toBe(true)
     rmSync(path.join(opencode, "build-witness"))
   }
+  // Packaging and incremental builds must agree about every applied vendor patch.
+  const assertCheck = (error?: string) => {
+    const result = run({}, ["--check"])
+    if (error) {
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain(error)
+    } else expect(result.status, result.stdout + result.stderr).toBe(0)
+    expect(existsSync(path.join(opencode, "build-witness"))).toBe(false)
+  }
+  const rebuild = () => {
+    const result = run()
+    expect(result.status, result.stdout + result.stderr).toBe(0)
+    expect(existsSync(path.join(opencode, "build-witness"))).toBe(true)
+    rmSync(path.join(opencode, "build-witness"))
+    assertCheck()
+  }
+  assertCheck()
+  const extraPatch = path.join(patches, "vendor-opencode-scheduled-turn.patch")
+  const extraWitness = path.join(f.vendor, "scheduled-turn-witness")
+  const patchBody = (value: string) => `diff --git a/scheduled-turn-witness b/scheduled-turn-witness\nnew file mode 100644\n--- /dev/null\n+++ b/scheduled-turn-witness\n@@ -0,0 +1 @@\n+${value}\n`
+  writeFileSync(extraPatch, patchBody("first"))
+  assertCheck("Vendor patch is not fully applied: vendor-opencode-scheduled-turn.patch")
+  expect(existsSync(extraWitness)).toBe(false)
+  expect(git(["apply", "--", extraPatch]).status).toBe(0)
+  assertCheck("Stale sidecar source")
+  rebuild()
+  writeFileSync(extraPatch, patchBody("updated"))
+  writeFileSync(extraWitness, "updated\n")
+  assertCheck("Stale sidecar source")
+  rebuild()
+  const renamedPatch = path.join(patches, "vendor-opencode-renamed.patch")
+  renameSync(extraPatch, renamedPatch)
+  assertCheck("Stale sidecar source")
+  rebuild()
+  expect(git(["apply", "--reverse", "--", renamedPatch]).status).toBe(0)
+  rmSync(renamedPatch)
+  assertCheck("Stale sidecar source")
+  rebuild()
+  mkdirSync(extraPatch)
+  assertCheck()
   // A changed workspace manifest must invalidate an otherwise successful cache.
   const pkg = JSON.parse(readFileSync(path.join(opencode, "package.json"), "utf8"))
   writeFileSync(path.join(opencode, "package.json"), JSON.stringify({ ...pkg, dependencies: { missing: "file:./missing" } }))

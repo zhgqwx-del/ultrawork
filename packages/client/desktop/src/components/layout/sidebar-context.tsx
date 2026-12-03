@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react"
-import { useLocation } from "react-router-dom"
+import { createPath, matchPath, useLocation, useNavigationType, type Location } from "react-router-dom"
+import { SCHEDULED_TASKS_PATH } from "@/lib/scheduling-client"
 
 /**
  * Artifact preview state (ADR-048). The preview and the right sidebar are
@@ -29,6 +30,8 @@ export type PreviewMode = "closed" | "half" | "full"
  * ~470px: tight, but usable — and maximize is one click away regardless.
  */
 const NARROW_MAIN_PX = 800
+
+type ScheduledTasksReturn = { path: string; state?: unknown }
 
 interface SidebarContextType {
   leftOpen: boolean
@@ -60,30 +63,60 @@ interface SidebarContextType {
    * (Home / a session / orchestration) instead of always jumping to `/`.
    */
   getReturnPath: () => string
+  getScheduledTasksReturn: () => ScheduledTasksReturn
 }
 
 const SidebarContext = createContext<SidebarContextType | null>(null)
 
-/** Single source of truth for "is this the Settings route". Used both to derive
- *  the forced-collapsed sidebar and to skip recording the return path, so the two
- *  never drift (e.g. if a `/settings-*` sibling route is added later). */
+/** Used for the forced-collapsed sidebar and for returning to an entry route. */
 export function isSettingsPath(pathname: string): boolean {
   return pathname === "/settings" || pathname.startsWith("/settings/")
+}
+
+function returnablePage(pathname: string) {
+  if (isSettingsPath(pathname)) return "settings"
+  if (matchPath(SCHEDULED_TASKS_PATH, pathname)) return "scheduling"
+  return null
 }
 
 export function SidebarProvider({ children }: { children: ReactNode }) {
   const [leftOpen, setLeftOpen] = useState(true)
   const [rightOpen, setRightOpen] = useState(false)
 
-  // Track the last non-settings location so Settings can return to it on close.
   const location = useLocation()
-  const lastMainPathRef = useRef("/")
+  const navigationType = useNavigationType()
+  const previousLocation = useRef(location)
+  const returnLocations = useRef<Location[]>([])
   useEffect(() => {
-    if (!isSettingsPath(location.pathname)) {
-      lastMainPathRef.current = location.pathname + location.search
+    const previous = previousLocation.current
+    previousLocation.current = location
+    const page = returnablePage(location.pathname)
+    if (!page) {
+      returnLocations.current = []
+      return
     }
-  }, [location.pathname, location.search])
-  const getReturnPath = useCallback(() => lastMainPathRef.current, [])
+    if (returnablePage(previous.pathname) === page) return
+
+    // A navigation that opens a page saves its source. Closing replaces the
+    // current entry with that source and unwinds nested visits in order.
+    const source = returnLocations.current.at(-1)
+    if (navigationType !== "PUSH" && source && createPath(location) === createPath(source)) {
+      returnLocations.current.pop()
+    } else {
+      returnLocations.current.push(previous)
+    }
+  }, [location, navigationType])
+  const getReturnPath = useCallback(() => {
+    const previous = returnLocations.current.at(-1)
+    return previous ? createPath(previous) : "/"
+  }, [])
+  const getScheduledTasksReturn = useCallback((): ScheduledTasksReturn => {
+    const previous = returnLocations.current.at(-1)
+    return {
+      path: getReturnPath(),
+      state: previous && isSettingsPath(previous.pathname) ? previous.state : undefined,
+    }
+  }, [getReturnPath])
 
   const [previewMode, setPreviewMode] = useState<PreviewMode>("closed")
   /** The right sidebar's state at the moment the preview took it over, so closing
@@ -146,6 +179,7 @@ export function SidebarProvider({ children }: { children: ReactNode }) {
         closePreview,
         togglePreviewMaximized,
         getReturnPath,
+        getScheduledTasksReturn,
       }}
     >
       {children}

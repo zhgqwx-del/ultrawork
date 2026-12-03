@@ -4,6 +4,8 @@ import { homedir } from "node:os"
 import { basename, isAbsolute, join, normalize, resolve } from "node:path"
 import { DEFAULT_BRAND, parseBrandIdentity, type BrandIdentity } from "./index"
 
+export { readNativeControl, type NativeControl } from "./native-control"
+
 export interface BrandPaths {
   appRoot: string
   configRoot: string

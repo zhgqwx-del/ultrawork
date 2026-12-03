@@ -16,6 +16,7 @@ import {
   type TaskMode,
 } from "@/lib/draft-context"
 import { useScreenshot } from "@/lib/use-screenshot"
+import { useChatSchedule } from "@/lib/use-chat-schedule"
 import { useAgents } from "@/lib/agent-context"
 import { useApi } from "@/lib/use-api"
 import { useWorkspace } from "@/lib/workspace-context"
@@ -150,6 +151,15 @@ export function HomePage() {
   }, [mode, attach, t])
 
   const isACP = isACPAgentId(agentId)
+  const chatSchedule = useChatSchedule({
+    text: input,
+    workspace: workspacePath,
+    agentId,
+    mode: mode === "team" ? { kind: "team", memberIds: [...memberIds] } : { kind: "single" },
+    model: isACP ? undefined : currentModel || undefined,
+    sourceKey: HOME_DRAFT_KEY,
+    available: Boolean(workspacePath) && !sending && !attach.blocker && !attach.checking && attach.items.length === 0,
+  })
 
   // Read the live draft text without making it an effect dependency (the hand-off effect
   // below must run on `location.state`, not on every keystroke).
@@ -329,6 +339,7 @@ export function HomePage() {
     // `checking` matters as much as `blocker`: the gate awaits a 4 MB GET /provider, and
     // paste-then-Enter would otherwise outrun a check that simply hadn't finished.
     if (attach.blocker || attach.checking) return
+    if (chatSchedule.openOnSend()) return
     // Pre-dispatch consent gate (ADR-057): offer the free-trial card instead of dispatching when
     // the only usable models are free Zen models and the user hasn't opted in. On consent it
     // re-invokes handleSend, which then falls through to the real dispatch. Skipped for ACP agents
@@ -388,6 +399,7 @@ export function HomePage() {
               value={input}
               onChange={setInput}
               onSend={handleSend}
+              scheduleAction={chatSchedule.openSuggestion}
               attachments={attachmentSlot}
               placeholder={mode === "team" ? t("team.inputPlaceholder") : t("placeholder.askAnything")}
               disabled={sending}

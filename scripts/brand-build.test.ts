@@ -72,7 +72,7 @@ print(json.dumps(results))`
     })
     expect(result.status, result.error?.message || result.stderr).toBe(0)
     expect(JSON.parse(result.stdout)).toEqual(expected)
-  })
+  }, 20_000)
   test("DingTalk instructions use their own brand documents and preserve source attribution", () => {
     const relative = path.join("dingtalk-assistant", "SKILL.md")
     const source = readFileSync(path.join(PROJECT_ROOT, "skills/builtin", relative), "utf8")

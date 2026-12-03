@@ -13,6 +13,7 @@ import { DraftProvider } from "./lib/draft-context"
 import { router } from "./router"
 import { openStartupGate } from "./lib/startup-gate"
 import { StartupBlocked } from "./components/startup-blocked"
+import { OpenCodeConnectionSettings } from "./components/settings/opencode-connection-settings"
 import { beginBootTracking, dismissSplashWhenReady } from "./lib/boot-splash"
 import "./index.css"
 
@@ -47,25 +48,33 @@ openStartupGate().then((status) => {
     dismissSplashWhenReady()
     return
   }
+  const recovery = status.openCodeRecovery
+  const profile = recovery ? { connection: recovery.connection, needsCredentials: false } : status.openCodeProfile
   root.render(
     <React.StrictMode>
-      <ConfigProvider>
+      <ConfigProvider initialOpenCodeProfile={profile}>
         <ThemeProvider>
           <I18nProvider>
-            <WorkspaceProvider>
-              <SSEProvider>
-                <AgentProvider>
-                  <ModelProvider>
-                    {/* OUTSIDE RouterProvider on purpose: composer drafts have to outlive
-                        the unmount that every route change performs on the page under
-                        <Outlet> (discussions/060). */}
-                    <DraftProvider>
-                      <RouterProvider router={router} />
-                    </DraftProvider>
-                  </ModelProvider>
-                </AgentProvider>
-              </SSEProvider>
-            </WorkspaceProvider>
+            {recovery ? (
+              <main className="min-h-screen overflow-auto bg-[var(--color-bg)] p-6 pt-12 text-[var(--color-fg)]">
+                <section className="mx-auto max-w-xl rounded-xl border border-[var(--color-border)] p-6">
+                  <OpenCodeConnectionSettings recovery={recovery.reason} onSaved={() => window.location.reload()} />
+                </section>
+              </main>
+            ) : (
+              <WorkspaceProvider>
+                <SSEProvider>
+                  <AgentProvider>
+                    <ModelProvider>
+                      {/* The composer draft must outlive RouterProvider navigation. */}
+                      <DraftProvider>
+                        <RouterProvider router={router} />
+                      </DraftProvider>
+                    </ModelProvider>
+                  </AgentProvider>
+                </SSEProvider>
+              </WorkspaceProvider>
+            )}
             <ThemedToaster />
           </I18nProvider>
         </ThemeProvider>

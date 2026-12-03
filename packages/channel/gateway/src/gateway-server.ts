@@ -10,6 +10,7 @@ import type { ChannelConfig, DingTalkChannelConfig, WeChatChannelConfig, WeComCh
 import type { QRRegistry } from "./qr-registry.js";
 import type { ChannelSessionEntry } from "./session-store.js";
 import { getIdleRotateMs } from "./bridge.js";
+import { createScheduledDeliveryRoutes, type ScheduledDeliveryTargets } from "./scheduled-delivery.js";
 
 function generateId(): string {
   return `ch_${randomBytes(6).toString("hex")}`;
@@ -75,6 +76,7 @@ export function createApp(
   qrRegistry: QRRegistry | undefined,
   auth: SidecarAuth | null,
   sessions?: ChannelSessionSource,
+  scheduled?: { book: ScheduledDeliveryTargets; controlToken: string },
 ): Hono {
   const app = new Hono();
 
@@ -98,6 +100,7 @@ export function createApp(
   if (auth) {
     app.use("/*", sidecarBasicAuth(auth));
   }
+  app.route("/", createScheduledDeliveryRoutes(scheduled?.book, scheduled?.controlToken));
 
   // Health check. Reports the idle-rotation threshold in force because nothing else
   // can: Tauri does not forward a sidecar's stdout, so the startup log is invisible,

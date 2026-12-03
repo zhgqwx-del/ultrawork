@@ -1,0 +1,806 @@
+diff --git a/packages/opencode/src/effect/runner.ts b/packages/opencode/src/effect/runner.ts
+index cb12b4c52b..7e6fa7c126 100644
+--- a/packages/opencode/src/effect/runner.ts
++++ b/packages/opencode/src/effect/runner.ts
+@@ -4,17 +4,22 @@ export interface Runner<A, E = never> {
+   readonly state: Runner.State<A, E>
+   readonly busy: boolean
+   readonly ensureRunning: (work: Effect.Effect<A, E>) => Effect.Effect<A, E>
++  readonly admitRun: (work: Effect.Effect<A, E>, owner?: string) => Effect.Effect<Effect.Effect<A, E>>
++  readonly cancelTurn: (owner: string) => Effect.Effect<Runner.TurnCancellation>
+   readonly startShell: (work: (signal: AbortSignal) => Effect.Effect<A, E>) => Effect.Effect<A, E>
++  readonly admitShell: (work: (signal: AbortSignal) => Effect.Effect<A, E>) => Effect.Effect<Effect.Effect<A, E>>
+   readonly cancel: Effect.Effect<void>
+ }
+
+ export namespace Runner {
+   export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
++  export type TurnCancellation = "requested" | "not_active" | "conflict"
+
+   interface RunHandle<A, E> {
+     id: number
+     done: Deferred.Deferred<A, E | Cancelled>
+     fiber: Fiber.Fiber<A, E>
++    owner?: string
+   }
+
+   interface ShellHandle<A, E> {
+@@ -65,26 +70,23 @@ export namespace Runner {
+       SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" ? idle : Effect.void, st] as const).pipe(Effect.flatten)
+
+     const finishRun = (id: number, done: Deferred.Deferred<A, E | Cancelled>, exit: Exit.Exit<A, E>) =>
+-      SynchronizedRef.modify(
++      SynchronizedRef.modifyEffect(
+         ref,
+-        (st) =>
+-          [
+-            Effect.gen(function* () {
+-              if (st._tag === "Running" && st.run.id === id) yield* idle
+-              yield* complete(done, exit)
+-            }),
+-            st._tag === "Running" && st.run.id === id ? ({ _tag: "Idle" } as const) : st,
+-          ] as const,
++        Effect.fnUntraced(function* (st) {
++          const current = st._tag === "Running" && st.run.id === id
++          if (current) yield* idle
++          return [complete(done, exit), current ? ({ _tag: "Idle" } as const) : st] as const
++        }),
+       ).pipe(Effect.flatten)
+
+-    const startRun = (work: Effect.Effect<A, E>, done: Deferred.Deferred<A, E | Cancelled>) =>
++    const startRun = (work: Effect.Effect<A, E>, done: Deferred.Deferred<A, E | Cancelled>, owner?: string) =>
+       Effect.gen(function* () {
+         const id = next()
+         const fiber = yield* work.pipe(
+           Effect.onExit((exit) => finishRun(id, done, exit)),
+           Effect.forkIn(scope),
+         )
+-        return { id, done, fiber } satisfies RunHandle<A, E>
++        return { id, done, fiber, owner } satisfies RunHandle<A, E>
+       })
+
+     const finishShell = (id: number) =>
+@@ -108,7 +110,7 @@ export namespace Runner {
+         yield* Fiber.await(shell.fiber).pipe(Effect.exit, Effect.asVoid)
+       })
+
+-    const ensureRunning = (work: Effect.Effect<A, E>) =>
++    const admitRun = (work: Effect.Effect<A, E>, owner?: string) =>
+       SynchronizedRef.modifyEffect(
+         ref,
+         Effect.fnUntraced(function* (st) {
+@@ -126,19 +128,29 @@ export namespace Runner {
+             }
+             case "Idle": {
+               const done = yield* Deferred.make<A, E | Cancelled>()
+-              const run = yield* startRun(work, done)
++              const run = yield* startRun(work, done, owner)
+               return [Deferred.await(done), { _tag: "Running", run }] as const
+             }
+           }
+         }),
+       ).pipe(
+-        Effect.flatten,
+-        Effect.catch(
+-          (e): Effect.Effect<A, E> => (e instanceof Cancelled ? (onInterrupt ?? Effect.die(e)) : Effect.fail(e as E)),
++        Effect.map(
++          Effect.catch(
++            (e): Effect.Effect<A, E> => (e instanceof Cancelled ? (onInterrupt ?? Effect.die(e)) : Effect.fail(e as E)),
++          ),
+         ),
+       )
+
+-    const startShell = (work: (signal: AbortSignal) => Effect.Effect<A, E>) =>
++    // Keep the generation busy until its own cleanup completes. A matched
++    // interruption never targets the next fiber, even if this one ends first.
++    const cancelTurn = (owner: string) =>
++      SynchronizedRef.modify(ref, (st): [Effect.Effect<TurnCancellation>, State<A, E>] => {
++        if (st._tag === "Idle") return [Effect.succeed("not_active"), st]
++        if (st._tag !== "Running" || st.run.owner !== owner) return [Effect.succeed("conflict"), st]
++        return [Fiber.interrupt(st.run.fiber).pipe(Effect.as("requested")), st]
++      }).pipe(Effect.flatten)
++
++    const admitShell = (work: (signal: AbortSignal) => Effect.Effect<A, E>) =>
+       SynchronizedRef.modifyEffect(
+         ref,
+         Effect.fnUntraced(function* (st) {
+@@ -166,7 +178,7 @@ export namespace Runner {
+             { _tag: "Shell", shell },
+           ] as const
+         }),
+-      ).pipe(Effect.flatten)
++      )
+
+     const cancel = SynchronizedRef.modify(ref, (st) => {
+       switch (st._tag) {
+@@ -208,8 +220,11 @@ export namespace Runner {
+       get busy() {
+         return state()._tag !== "Idle"
+       },
+-      ensureRunning,
+-      startShell,
++      ensureRunning: (work) => admitRun(work).pipe(Effect.flatten),
++      admitRun,
++      cancelTurn,
++      startShell: (work) => admitShell(work).pipe(Effect.flatten),
++      admitShell,
+       cancel,
+     }
+   }
+diff --git a/packages/opencode/src/server/routes/session.ts b/packages/opencode/src/server/routes/session.ts
+index c33c5e989b..761aff226f 100644
+--- a/packages/opencode/src/server/routes/session.ts
++++ b/packages/opencode/src/server/routes/session.ts
+@@ -6,12 +6,11 @@ import z from "zod"
+ import { Session } from "../../session"
+ import { MessageV2 } from "../../session/message-v2"
+ import { SessionPrompt } from "../../session/prompt"
+-import { SessionCompaction } from "../../session/compaction"
++import { scheduledTurns } from "../../session/scheduled-turn"
+ import { SessionRevert } from "../../session/revert"
+ import { SessionStatus } from "@/session/status"
+ import { SessionSummary } from "@/session/summary"
+ import { Todo } from "../../session/todo"
+-import { Agent } from "../../agent/agent"
+ import { Snapshot } from "@/snapshot"
+ import { Log } from "../../util/log"
+ import { Permission } from "@/permission"
+@@ -212,6 +211,24 @@ export const SessionRoutes = lazy(() =>
+         return c.json(session)
+       },
+     )
++    .post(
++      "/:sessionID/discard_empty",
++      describeRoute({
++        summary: "Discard an unused prepared session",
++        description: "Remove the unchanged session only while it has no conversation or pending turn.",
++        operationId: "session.discard_empty",
++        responses: {
++          200: {
++            description: "Whether the unused session was removed",
++            content: { "application/json": { schema: resolver(z.boolean()) } },
++          },
++          ...errors(400),
++        },
++      }),
++      validator("param", z.object({ sessionID: SessionID.zod })),
++      validator("json", Session.DiscardEmptyInput.omit({ sessionID: true })),
++      async (c) => c.json(await SessionPrompt.discardEmpty({ ...c.req.valid("json"), ...c.req.valid("param") })),
++    )
+     .delete(
+       "/:sessionID",
+       describeRoute({
+@@ -385,6 +402,32 @@ export const SessionRoutes = lazy(() =>
+         return c.json(true)
+       },
+     )
++    .post(
++      "/:sessionID/abort_turn",
++      describeRoute({
++        summary: "Stop an identified turn",
++        description: "Request interruption of the identified initial turn if its active runner is exclusively owned by that turn.",
++        operationId: "session.abort_turn",
++        responses: {
++          200: {
++            description: "Interruption requested, no active runner, or active ownership conflict",
++            content: {
++              "application/json": {
++                schema: resolver(z.object({ state: z.enum(["requested", "not_active", "conflict"]) })),
++              },
++            },
++          },
++          ...errors(400),
++        },
++      }),
++      validator("param", z.object({ sessionID: SessionID.zod })),
++      validator("json", SessionPrompt.CancelTurnInput),
++      async (c) => {
++        const { sessionID } = c.req.valid("param")
++        const { messageID } = c.req.valid("json")
++        return c.json({ state: await SessionPrompt.cancelTurn(sessionID, messageID) })
++      },
++    )
+     .post(
+       "/:sessionID/share",
+       describeRoute({
+@@ -521,27 +564,14 @@ export const SessionRoutes = lazy(() =>
+       async (c) => {
+         const sessionID = c.req.valid("param").sessionID
+         const body = c.req.valid("json")
+-        const session = await Session.get(sessionID)
+-        await SessionRevert.cleanup(session)
+-        const msgs = await Session.messages({ sessionID })
+-        let currentAgent = await Agent.defaultAgent()
+-        for (let i = msgs.length - 1; i >= 0; i--) {
+-          const info = msgs[i].info
+-          if (info.role === "user") {
+-            currentAgent = info.agent || (await Agent.defaultAgent())
+-            break
+-          }
+-        }
+-        await SessionCompaction.create({
++        await SessionPrompt.summarize({
+           sessionID,
+-          agent: currentAgent,
+           model: {
+             providerID: body.providerID,
+             modelID: body.modelID,
+           },
+           auto: body.auto,
+         })
+-        await SessionPrompt.loop({ sessionID })
+         return c.json(true)
+       },
+     )
+@@ -858,6 +888,58 @@ export const SessionRoutes = lazy(() =>
+         })
+       },
+     )
++    .post(
++      "/:sessionID/scheduled_prompt_async",
++      describeRoute({
++        summary: "Start an identified scheduled turn",
++        operationId: "session.scheduled_prompt_async",
++        responses: {
++          204: { description: "Scheduled turn registered" },
++          409: { description: "Session cannot be reserved for a scheduled turn" },
++          ...errors(400, 404),
++        },
++      }),
++      validator("param", z.object({ sessionID: SessionID.zod })),
++      validator("json", SessionPrompt.ScheduledPromptInput.omit({ sessionID: true })),
++      async (c) => {
++        const { sessionID } = c.req.valid("param")
++        if (!(await SessionPrompt.schedule({ ...c.req.valid("json"), sessionID }))) {
++          return c.json({ error: "scheduled_turn_busy" } as const, 409)
++        }
++        return c.body(null, 204)
++      },
++    )
++    .get(
++      "/:sessionID/scheduled_turn/:messageID",
++      describeRoute({
++        summary: "Read the scheduled turn wait budget",
++        operationId: "session.scheduled_turn",
++        responses: {
++          200: {
++            description: "In-process scheduled turn status",
++            content: {
++              "application/json": {
++                schema: resolver(z.object({
++                  state: z.enum(["active", "waiting", "expired", "finished"]),
++                  waitedMs: z.number(),
++                  waitingSince: z.number().optional(),
++                  deadlineAt: z.number().optional(),
++                  childSessionIDs: SessionID.zod.array().optional(),
++                })),
++              },
++            },
++          },
++          ...errors(400, 404),
++        },
++      }),
++      validator("param", z.object({ sessionID: SessionID.zod, messageID: MessageID.zod })),
++      async (c) => {
++        const { sessionID, messageID } = c.req.valid("param")
++        const status = scheduledTurns.status(sessionID, messageID)
++        if (!status) return c.json({ error: "scheduled_turn_unknown" } as const, 404)
++        return c.json(status)
++      },
++    )
+     .post(
+       "/:sessionID/command",
+       describeRoute({
+@@ -1021,10 +1103,13 @@ export const SessionRoutes = lazy(() =>
+       validator("json", z.object({ response: Permission.Reply })),
+       async (c) => {
+         const params = c.req.valid("param")
+-        Permission.reply({
++        const result = await Permission.reply({
++          sessionID: params.sessionID,
+           requestID: params.permissionID,
+           reply: c.req.valid("json").response,
+         })
++        if (result === "expired") return c.json({ error: "scheduled_interaction_expired" } as const, 409)
++        if (result === "mismatch") return c.json({ error: "permission_session_mismatch" } as const, 409)
+         return c.json(true)
+       },
+     ),
+diff --git a/packages/opencode/test/server/session-actions.test.ts b/packages/opencode/test/server/session-actions.test.ts
+index e6dba676ce..d4605e8b5b 100644
+--- a/packages/opencode/test/server/session-actions.test.ts
++++ b/packages/opencode/test/server/session-actions.test.ts
+@@ -35,6 +35,74 @@ async function user(sessionID: SessionID, text: string) {
+ }
+
+ describe("session action routes", () => {
++  test("discard_empty removes only the unchanged, unused session in the saved workspace", async () => {
++    await using tmp = await tmpdir({ git: true })
++    await using other = await tmpdir({ git: true })
++    await Instance.provide({
++      directory: tmp.path,
++      fn: async () => {
++        const app = Server.Default()
++        const snapshot = (session: Session.Info) => ({
++          directory: session.directory, title: session.title, slug: session.slug,
++          createdAt: session.time.created, updatedAt: session.time.updated,
++        })
++        const discard = async (session: Session.Info, expected = snapshot(session), directory = tmp.path) => {
++          const response = await app.request(`/session/${session.id}/discard_empty`, {
++            method: "POST",
++            headers: { "content-type": "application/json", "x-opencode-directory": encodeURIComponent(directory) },
++            body: JSON.stringify(expected),
++          })
++          expect(response.status).toBe(200)
++          return response.json()
++        }
++
++        const fresh = await Session.create({ title: "Scheduled report" })
++        expect(await discard(fresh, { ...snapshot(fresh), slug: "different" })).toBe(false)
++        expect(await discard(fresh, snapshot(fresh), other.path)).toBe(false)
++        expect(await discard(fresh)).toBe(true)
++        expect((await app.request(`/session/${fresh.id}`)).status).toBe(404)
++        expect(await discard(fresh)).toBe(false)
++
++        const used = await Session.create({})
++        const first = await user(used.id, "Human first turn")
++        expect(await discard(used)).toBe(false)
++        expect((await Session.messages({ sessionID: used.id }))[0].info.id).toBe(first.id)
++
++        const edited = await Session.create({})
++        await Session.setTitle({ sessionID: edited.id, title: "Renamed" })
++        expect(await discard(edited)).toBe(false)
++        expect((await Session.get(edited.id)).title).toBe("Renamed")
++
++        const parent = await Session.create({})
++        const child = await Session.create({ parentID: parent.id })
++        expect(await discard(parent)).toBe(false)
++        expect(await discard(child)).toBe(false)
++        expect((await Session.get(child.id)).parentID).toBe(parent.id)
++      },
++    })
++  })
++
++  test("abort_turn validates the message ID and reports no matching active turn", async () => {
++    await using tmp = await tmpdir({ git: true })
++    await Instance.provide({
++      directory: tmp.path,
++      fn: async () => {
++        const session = await Session.create({})
++        const request = (body: object) =>
++          Server.Default().request(`/session/${session.id}/abort_turn`, {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify(body),
++          })
++
++        expect((await request({})).status).toBe(400)
++        const response = await request({ messageID: MessageID.ascending() })
++        expect(response.status).toBe(200)
++        expect(await response.json()).toEqual({ state: "not_active" })
++      },
++    })
++  })
++
+   test("abort route calls SessionPrompt.cancel", async () => {
+     await using tmp = await tmpdir({ git: true })
+     await Instance.provide({
+diff --git a/packages/opencode/test/session/prompt-effect.test.ts b/packages/opencode/test/session/prompt-effect.test.ts
+index 6f81ffca39..f6b2890310 100644
+--- a/packages/opencode/test/session/prompt-effect.test.ts
++++ b/packages/opencode/test/session/prompt-effect.test.ts
+@@ -15,6 +15,7 @@ import { Plugin } from "../../src/plugin"
+ import { Provider as ProviderSvc } from "../../src/provider/provider"
+ import type { Provider } from "../../src/provider/provider"
+ import { ModelID, ProviderID } from "../../src/provider/schema"
++import { Server } from "../../src/server/server"
+ import { Session } from "../../src/session"
+ import { LLM } from "../../src/session/llm"
+ import { MessageV2 } from "../../src/session/message-v2"
+@@ -25,6 +26,7 @@ import { SessionProcessor } from "../../src/session/processor"
+ import { SessionPrompt } from "../../src/session/prompt"
+ import { MessageID, PartID, SessionID } from "../../src/session/schema"
+ import { SessionStatus } from "../../src/session/status"
++import { scheduledTurns } from "../../src/session/scheduled-turn"
+ import { Shell } from "../../src/shell/shell"
+ import { Snapshot } from "../../src/snapshot"
+ import { TaskTool } from "../../src/tool/task"
+@@ -180,6 +182,24 @@ function makeHttp() {
+ const it = testEffect(makeHttp())
+ const unix = process.platform !== "win32" ? it.live : it.live.skip
+
++async function directoryRequest(dir: string, path: string, body?: object) {
++  return Server.Default().request(path, {
++    method: body ? "POST" : "GET",
++    headers: { "content-type": "application/json", "x-opencode-directory": encodeURIComponent(dir) },
++    body: body ? JSON.stringify(body) : undefined,
++  })
++}
++
++async function eventually<T>(description: string, read: () => Promise<T | undefined>): Promise<T> {
++  const limit = performance.now() + 5000
++  while (performance.now() < limit) {
++    const result = await read()
++    if (result !== undefined) return result
++    await Bun.sleep(15)
++  }
++  throw new Error(`Timed out waiting for ${description}`)
++}
++
+ // Config that registers a custom "test" provider with a "test-model" model
+ // so Provider.getModel("test", "test-model") succeeds inside the loop.
+ const cfg = {
+@@ -300,6 +320,97 @@ const boot = Effect.fn("test.boot")(function* (input?: { title?: string }) {
+
+ // Loop semantics
+
++it.live("discard_empty preserves a human first turn that is preparing before its message exists", () =>
++  provideTmpdirServer(
++    Effect.fnUntraced(function* () {
++      const prompt = yield* SessionPrompt.Service
++      const sessions = yield* Session.Service
++      const chat = yield* sessions.create({ title: "Scheduled report" })
++      const entered = defer<void>()
++      const release = defer<void>()
++      const get = sessions.get
++      const delayed = spyOn(sessions, "get").mockImplementationOnce((id) =>
++        Effect.promise(() => {
++          entered.resolve()
++          return release.promise
++        }).pipe(Effect.flatMap(() => get(id))),
++      )
++      const messageID = MessageID.ascending()
++      try {
++        const human = yield* prompt.prompt({
++          sessionID: chat.id, messageID, model: ref, agent: "build", noReply: true,
++          parts: [{ type: "text", text: "Human first turn" }],
++        }).pipe(Effect.forkChild)
++        yield* Effect.promise(() => entered.promise)
++        expect(yield* sessions.messages({ sessionID: chat.id })).toEqual([])
++        expect(yield* prompt.discardEmpty({
++          sessionID: chat.id, directory: chat.directory, title: chat.title, slug: chat.slug,
++          createdAt: chat.time.created, updatedAt: chat.time.updated,
++        })).toBe(false)
++        release.resolve()
++        expect((yield* Fiber.join(human)).info.id).toBe(messageID)
++        expect((yield* sessions.messages({ sessionID: chat.id }))[0].info.id).toBe(messageID)
++      } finally {
++        release.resolve()
++        delayed.mockRestore()
++      }
++    }),
++    { git: true, config: providerCfg },
++  ),
++)
++
++it.live("discard_empty rechecks for a first turn that arrived after cleanup began", () =>
++  provideTmpdirServer(
++    Effect.fnUntraced(function* () {
++      const prompt = yield* SessionPrompt.Service
++      const sessions = yield* Session.Service
++      const chat = yield* sessions.create({ title: "Scheduled report" })
++      const cleanupEntered = defer<void>()
++      const cleanupRelease = defer<void>()
++      const humanEntered = defer<void>()
++      const humanRelease = defer<void>()
++      const discardEmpty = sessions.discardEmpty
++      const get = sessions.get
++      const discardSpy = spyOn(sessions, "discardEmpty").mockImplementationOnce((input, canDiscard) =>
++        Effect.promise(() => {
++          cleanupEntered.resolve()
++          return cleanupRelease.promise
++        }).pipe(Effect.flatMap(() => discardEmpty(input, canDiscard))),
++      )
++      const getSpy = spyOn(sessions, "get").mockImplementationOnce((id) =>
++        Effect.promise(() => {
++          humanEntered.resolve()
++          return humanRelease.promise
++        }).pipe(Effect.flatMap(() => get(id))),
++      )
++      const messageID = MessageID.ascending()
++      try {
++        const cleanup = yield* prompt.discardEmpty({
++          sessionID: chat.id, directory: chat.directory, title: chat.title, slug: chat.slug,
++          createdAt: chat.time.created, updatedAt: chat.time.updated,
++        }).pipe(Effect.forkChild)
++        yield* Effect.promise(() => cleanupEntered.promise)
++        const human = yield* prompt.prompt({
++          sessionID: chat.id, messageID, model: ref, agent: "build", noReply: true,
++          parts: [{ type: "text", text: "Human first turn" }],
++        }).pipe(Effect.forkChild)
++        yield* Effect.promise(() => humanEntered.promise)
++        cleanupRelease.resolve()
++        expect(yield* Fiber.join(cleanup)).toBe(false)
++        humanRelease.resolve()
++        expect((yield* Fiber.join(human)).info.id).toBe(messageID)
++        expect((yield* sessions.messages({ sessionID: chat.id }))[0].info.id).toBe(messageID)
++      } finally {
++        cleanupRelease.resolve()
++        humanRelease.resolve()
++        discardSpy.mockRestore()
++        getSpy.mockRestore()
++      }
++    }),
++    { git: true, config: providerCfg },
++  ),
++)
++
+ it.live("loop exits immediately when last assistant has stop finish", () =>
+   provideTmpdirServer(
+     Effect.fnUntraced(function* ({ llm }) {
+@@ -709,6 +820,177 @@ it.live(
+
+ // Queue semantics
+
++it.live("prompt after revert inherits the last retained model", () =>
++  provideTmpdirInstance(
++    () => Effect.gen(function* () {
++      const { prompt, sessions, chat } = yield* boot()
++      yield* user(chat.id, "retained")
++      const discarded = yield* user(chat.id, "discarded")
++      yield* sessions.updateMessage({ ...discarded, model: { ...ref, modelID: ModelID.make("discarded-model") } })
++      yield* sessions.setRevert({
++        sessionID: chat.id,
++        revert: { messageID: discarded.id },
++        summary: { additions: 0, deletions: 0, files: 0 },
++      })
++
++      const message = yield* prompt.prompt({
++        sessionID: chat.id, agent: "build", noReply: true, parts: [{ type: "text", text: "new direction" }],
++      })
++      expect(message.info.role === "user" && message.info.model).toEqual(ref)
++    }),
++    { git: true, config: cfg },
++  ),
++)
++
++it.live("exact stop interrupts only its active turn and ignores a stale ID", () =>
++  provideTmpdirServer(
++    Effect.fnUntraced(function* ({ dir, llm }) {
++      const post = <T>(path: string, body: object) => Effect.promise(async () => {
++        const response = await Server.Default().request(path, {
++          method: "POST",
++          headers: { "content-type": "application/json", "x-opencode-directory": encodeURIComponent(dir) },
++          body: JSON.stringify(body),
++        })
++        expect(response.status).toBe(200)
++        return await response.json() as T
++      })
++      const chat = yield* post<Session.Info>("/session", { title: "Exact stop" })
++      const first = MessageID.ascending()
++      yield* llm.hang
++
++      const send = (messageID: MessageID, text: string) =>
++        post<MessageV2.WithParts>(`/session/${chat.id}/message`, {
++          messageID, agent: "build", model: ref, parts: [{ type: "text", text }],
++        })
++      const stop = () => post<{ state: string }>(`/session/${chat.id}/abort_turn`, { messageID: first })
++
++      const running = yield* send(first, "scheduled prompt").pipe(Effect.forkChild)
++      yield* llm.wait(1)
++      expect(yield* stop()).toEqual({ state: "requested" })
++      const stopped = yield* Fiber.join(running)
++      expect(stopped.info.role === "assistant" && stopped.info.error?.name).toBe("MessageAbortedError")
++      expect(yield* stop()).toEqual({ state: "not_active" })
++
++      const gate = defer<void>()
++      yield* llm.hold("follow-up completed", gate.promise)
++      const followUp = MessageID.ascending()
++      const continued = yield* send(followUp, "ordinary follow-up").pipe(Effect.forkChild)
++      yield* llm.wait(2)
++      expect(yield* stop()).toEqual({ state: "conflict" })
++      gate.resolve()
++
++      const result = yield* Fiber.join(continued)
++      expect(result.info.role === "assistant" && result.info.parentID).toBe(followUp)
++      expect(result.parts.some((part) => part.type === "text" && part.text === "follow-up completed")).toBe(true)
++      expect(yield* llm.calls).toBe(2)
++    }),
++    { git: true, config: providerCfg },
++  ),
++)
++
++for (const kind of ["question", "permission"] as const) {
++  it.live(`AC-SCHED-023: real marked prompt rejects a late ${kind} before mutation`, () =>
++    provideTmpdirServer(
++      Effect.fnUntraced(function* ({ dir, llm }) {
++        const request = (path: string, body?: object) => directoryRequest(dir, path, body)
++        const chat = yield* Effect.promise(async () => await (await request("/session", { title: "Deadline" })).json() as Session.Info)
++        const ordinary = yield* Effect.promise(async () => await (await request("/session", { title: "Unrelated" })).json() as Session.Info)
++        const messageID = MessageID.ascending()
++        const file = path.join(dir, "deadline-should-not-write.txt")
++        const question = { header: "Choice", question: "Proceed?", options: [
++          { label: "Yes", description: "Proceed" }, { label: "No", description: "Do not proceed" },
++        ] }
++        const askQuestion = Effect.gen(function* () {
++          yield* llm.toolMatch(({ body }) => {
++            const tools = body.tools as Array<{ function?: { name?: string } }> | undefined
++            return !!tools?.some((tool) => tool.function?.name === "tool_search") &&
++              !tools.some((tool) => tool.function?.name === "question")
++          }, "tool_search", { query: "select:question" })
++          yield* llm.tool("question", { questions: [question] })
++        })
++        if (kind === "question") yield* askQuestion
++        else yield* llm.tool("write", { filePath: file, content: "should not write" })
++        const input = { messageID, agent: "build", model: ref, parts: [{ type: "text", text: "scheduled deadline" }] }
++        const route = `/session/${chat.id}/scheduled_prompt_async`
++        const statusRoute = `/session/${chat.id}/scheduled_turn/${messageID}`
++        expect((yield* Effect.promise(() => request(route, input))).status).toBe(204)
++        expect((yield* Effect.promise(() => request(route, input))).status).toBe(409)
++        expect((yield* Effect.promise(() => request(`/session/${ordinary.id}/scheduled_turn/${messageID}`))).status).toBe(404)
++
++        const pending = (sessionID: SessionID, parentID: MessageID) => eventually(`${sessionID} ${kind} request`, async () => {
++          const requests = await (await request(`/${kind}`)).json() as Array<{ id: string; sessionID: SessionID }>
++          if (!requests.some((req) => req.sessionID === sessionID)) {
++            const history = await (await request(`/session/${sessionID}/message`)).json() as MessageV2.WithParts[]
++            const error = history.filter(({ info }) => info.role === "assistant" && info.parentID === parentID)
++              .flatMap(({ parts }) => parts).find(
++              (part): part is ErrorToolPart => part.type === "tool" && part.state.status === "error",
++            )
++            if (error) throw new Error(error.state.error)
++          }
++          return requests.find((req) => req.sessionID === sessionID)
++        })
++        const original = yield* Effect.promise(() => pending(chat.id, messageID))
++        const waiting = yield* Effect.promise(async () => await (await request(statusRoute)).json() as { state: string })
++        expect(waiting.state).toBe("waiting")
++
++        const reply = kind === "question" ? { answers: [["Yes"]] } : { reply: "always" }
++        if (kind === "permission") {
++          const wrong = yield* Effect.promise(() => request(`/session/${ordinary.id}/permissions/${original.id}`, { response: "always" }))
++          expect(wrong.status).toBe(409)
++          expect(yield* Effect.promise(() => wrong.json())).toEqual({ error: "permission_session_mismatch" })
++        }
++
++        // Move only the fixture's clock while issuing the real engine request.
++        // Keep the native timer untriggered so this exercises the reply fence.
++        const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 30 * 60_000 + 1_000)
++        try {
++          const late = yield* Effect.promise(() => request(`/${kind}/${original.id}/reply`, reply))
++          expect(late.status).toBe(409)
++          expect(yield* Effect.promise(() => late.json())).toEqual({ error: "scheduled_interaction_expired" })
++        } finally {
++          clock.mockRestore()
++        }
++
++        const aborted = yield* Effect.promise(() => eventually("persisted exact abort", async () => {
++          const history = await (await request(`/session/${chat.id}/message`)).json() as MessageV2.WithParts[]
++          return history.find(({ info }) => info.role === "assistant" && info.parentID === messageID &&
++            info.time.completed && info.error?.name === "MessageAbortedError")
++        }))
++        expect(aborted.info.role === "assistant" && aborted.info.error?.name).toBe("MessageAbortedError")
++        expect(yield* Effect.promise(async () => await (await request(statusRoute)).json())).toEqual({
++          state: "expired", waitedMs: 30 * 60_000,
++        })
++        const expiredPath = kind === "question" ? `/question/${original.id}/reject` : `/session/${chat.id}/permissions/${original.id}`
++        expect((yield* Effect.promise(() => request(expiredPath, { response: "always" }))).status).toBe(409)
++        expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
++        yield* Effect.promise(() => eventually("engine admission release", async () =>
++          scheduledTurns.member(chat.id) ? undefined : true,
++        ))
++
++        // A normal follow-up can use the original session after cleanup. Its
++        // permission still needs approval even after the late always response.
++        if (kind === "question") yield* askQuestion
++        else yield* llm.tool("write", { filePath: file, content: "ordinary write" })
++        yield* llm.text("ordinary completed")
++        const normalID = MessageID.ascending()
++        expect((yield* Effect.promise(() => request(`/session/${chat.id}/prompt_async`, {
++          ...input, messageID: normalID,
++        }))).status).toBe(204)
++        const normal = yield* Effect.promise(() => pending(chat.id, normalID))
++        const normalReply = kind === "question" ? { answers: [["Yes"]] } : { reply: "once" }
++        expect((yield* Effect.promise(() => request(`/${kind}/${normal.id}/reply`, normalReply))).status).toBe(200)
++        yield* Effect.promise(() => eventually("ordinary terminal answer", async () => {
++          const history = await (await request(`/session/${chat.id}/message`)).json() as MessageV2.WithParts[]
++          return history.find(({ info, parts }) => info.role === "assistant" && info.parentID === normalID &&
++            parts.some((part) => part.type === "text" && part.text === "ordinary completed"))
++        }))
++        if (kind === "permission") expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("ordinary write")
++      }),
++      { git: true, config: (url) => ({ ...providerCfg(url), permission: { edit: "ask" } }) },
++    ),
++  )
++}
++
+ it.live("concurrent loop callers get same result", () =>
+   provideTmpdirInstance(
+     (dir) =>
+@@ -764,9 +1046,11 @@ it.live(
+         yield* llm.hold("first", gate.promise)
+         yield* llm.text("second")
+
++        const firstId = MessageID.ascending()
+         const a = yield* prompt
+           .prompt({
+             sessionID: chat.id,
++            messageID: firstId,
+             agent: "build",
+             model: ref,
+             parts: [{ type: "text", text: "first" }],
+@@ -796,6 +1080,8 @@ it.live(
+           throw new Error("timed out waiting for second prompt to save")
+         })
+
++        expect(yield* prompt.cancelTurn(chat.id, firstId)).toBe("conflict")
++
+         gate.resolve()
+
+         const [ea, eb] = yield* Effect.all([Fiber.await(a), Fiber.await(b)])
+diff --git a/packages/opencode/src/session/index.ts b/packages/opencode/src/session/index.ts
+index 41fad1a9d4..5c59eaef68 100644
+--- a/packages/opencode/src/session/index.ts
++++ b/packages/opencode/src/session/index.ts
+@@ -12,7 +12,7 @@ import { Installation } from "../installation"
+ import { Database, NotFoundError, eq, and, gte, isNull, desc, like, inArray, lt } from "../storage/db"
+ import { SyncEvent } from "../sync"
+ import type { SQL } from "../storage/db"
+-import { SessionTable } from "./session.sql"
++import { MessageTable, SessionTable, TodoTable } from "./session.sql"
+ import { ProjectTable } from "../project/project.sql"
+ import { Storage } from "@/storage/storage"
+ import { Log } from "../util/log"
+@@ -312,6 +312,16 @@ export namespace Session {
+     }
+   }
+
++  export const DiscardEmptyInput = z.object({
++    sessionID: SessionID.zod,
++    directory: z.string().min(1),
++    slug: z.string().min(1),
++    title: z.string(),
++    createdAt: z.int().nonnegative(),
++    updatedAt: z.int().nonnegative(),
++  })
++  export type DiscardEmptyInput = z.infer<typeof DiscardEmptyInput>
++
+   export interface Interface {
+     readonly create: (input?: {
+       parentID?: SessionID
+@@ -337,6 +347,7 @@ export namespace Session {
+     readonly diff: (sessionID: SessionID) => Effect.Effect<Snapshot.FileDiff[]>
+     readonly messages: (input: { sessionID: SessionID; limit?: number }) => Effect.Effect<MessageV2.WithParts[]>
+     readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
++    readonly discardEmpty: (input: DiscardEmptyInput, canDiscard: () => boolean) => Effect.Effect<boolean>
+     readonly remove: (sessionID: SessionID) => Effect.Effect<void>
+     readonly updateMessage: <T extends MessageV2.Info>(msg: T) => Effect.Effect<T>
+     readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
+@@ -457,6 +468,30 @@ export namespace Session {
+         return rows.map(fromRow)
+       })
+
++      const discardEmpty = Effect.fn("Session.discardEmpty")(function* (input: DiscardEmptyInput, canDiscard: () => boolean) {
++        const context = yield* InstanceState.context
++        if (context.directory !== input.directory) return false
++        const cfg = yield* config.get()
++        if (Flag.OPENCODE_AUTO_SHARE || cfg.share === "auto") return false
++        // Keep the snapshot, history, and deletion in one write transaction.
++        return yield* Effect.sync(() => Database.transaction((tx) => {
++          if (!canDiscard()) return false
++          const row = tx.select().from(SessionTable).where(eq(SessionTable.id, input.sessionID)).get()
++          if (!row || row.project_id !== context.project.id || row.directory !== input.directory ||
++              row.slug !== input.slug || row.title !== input.title || row.time_created !== input.createdAt ||
++              row.time_updated !== input.updatedAt || row.parent_id !== null || row.workspace_id !== null ||
++              row.time_archived !== null || row.time_compacting !== null || row.share_url !== null ||
++              row.revert !== null || row.permission !== null || row.summary_additions !== null ||
++              row.summary_deletions !== null || row.summary_files !== null || row.summary_diffs !== null) return false
++          if (tx.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.session_id, row.id)).get() ||
++              tx.select({ id: SessionTable.id }).from(SessionTable).where(eq(SessionTable.parent_id, row.id)).get() ||
++              tx.select({ id: TodoTable.session_id }).from(TodoTable).where(eq(TodoTable.session_id, row.id)).get()) return false
++          SyncEvent.run(Event.Deleted, { sessionID: row.id, info: fromRow(row) })
++          SyncEvent.remove(row.id)
++          return true
++        }, { behavior: "immediate" }))
++      })
++
+       const remove: (sessionID: SessionID) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID: SessionID) {
+         try {
+           const session = yield* get(sessionID)
+@@ -670,6 +705,7 @@ export namespace Session {
+         diff,
+         messages,
+         children,
++        discardEmpty,
+         remove,
+         updateMessage,
+         removeMessage,

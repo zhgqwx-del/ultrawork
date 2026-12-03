@@ -93,6 +93,22 @@ export interface UwStoredMessage {
   parts: UwPart[]
 }
 
+export interface ScheduledACPTurn {
+  messageId: string
+  submitted?: true
+  dispatcherPid?: number
+  workerPid?: number
+  outcome?: "completed" | "failed" | "aborted"
+}
+
+export interface ScheduledACPDelegate {
+  dispatcherPid: number
+  messageId?: string
+  deadlineAt?: number
+  workerPid?: number
+  settled?: true
+}
+
 /** On-disk session record: id mapping + shaped history (W4b). */
 export interface PersistedACPSession {
   version: 1
@@ -111,6 +127,10 @@ export interface PersistedACPSession {
   messages: UwStoredMessage[]
   /** Latest task plan (ADR-038) — restored so switch-back after restart still shows it. */
   plan?: UwPlanStep[]
+  scheduledTurn?: ScheduledACPTurn
+  scheduledDelegate?: ScheduledACPDelegate
+  /** Orchestration children run their ACP process in the child's workspace. */
+  workspaceConnection?: true
 }
 
 // --- OpenCode-shaped wire types (subset the sidecar emits) ---
@@ -185,6 +205,7 @@ export interface UwMessageInfo {
   id: string
   sessionID: string
   role: "user" | "assistant"
+  parentID?: string
   time: { created: number; completed?: number }
   modelID?: string
   providerID?: string

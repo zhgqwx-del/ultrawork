@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 mod background;
 mod brand;
+mod opencode_profile;
+mod scheduling_control;
 mod webview_runtime;
 pub use webview_runtime::ensure_webview_runtime;
 
@@ -176,6 +178,40 @@ fn await_boot_ports_ready(timeout: Duration) {
     let (lock, cvar) = &BOOT_PORTS_READY;
     let Ok(ready) = lock.lock() else { return };
     let _ = cvar.wait_timeout_while(ready, timeout, |ready| !*ready);
+}
+
+#[derive(Clone, Copy)]
+enum GatewayStartup {
+    Pending,
+    Ready(u16),
+    Failed,
+}
+
+static GATEWAY_STARTUP: (Mutex<GatewayStartup>, std::sync::Condvar) =
+    (Mutex::new(GatewayStartup::Pending), std::sync::Condvar::new());
+
+fn finish_gateway_startup(state: GatewayStartup) {
+    let (lock, cvar) = &GATEWAY_STARTUP;
+    if let Ok(mut startup) = lock.lock() {
+        *startup = state;
+        cvar.notify_all();
+    }
+}
+
+/// The sidebar can wait independently of the OpenCode-gated desktop startup.
+#[tauri::command]
+async fn wait_for_channel_gateway() -> Option<u16> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (lock, cvar) = &GATEWAY_STARTUP;
+        let startup = lock.lock().ok()?;
+        let (startup, _) = cvar
+            .wait_timeout_while(startup, BOOT_PORTS_WAIT, |state| matches!(state, GatewayStartup::Pending))
+            .ok()?;
+        match *startup {
+            GatewayStartup::Ready(port) => Some(port),
+            _ => None,
+        }
+    }).await.ok().flatten()
 }
 
 #[derive(Clone, Serialize)]
@@ -634,7 +670,13 @@ fn reap_orphaned_sidecars() -> Result<(), String> {
     let Some(owner) = doc.get("owner").and_then(|v| serde_json::from_value::<brand::ProcessIdentity>(v.clone()).ok()) else {
         return Err("The previous runtime has no verifiable host identity; close its processes before restarting".into());
     };
-    if brand::same_process(&owner) { return Err("Another live host owns this runtime registry".into()); }
+    #[cfg(target_os = "windows")]
+    let owner_is_live = brand::compare_process(&owner).ok_or_else(||
+        format!("Cannot verify previous host PID {}; close it before restarting. No process or data was changed", owner.pid))?;
+    #[cfg(not(target_os = "windows"))]
+    let owner_is_live = brand::same_process(&owner);
+    if owner_is_live { return Err("Another live host owns this runtime registry".into()); }
+    let mut owned = Vec::new();
     for (key, _) in PORTS_JSON_SIDECARS {
         let entry = &doc[*key];
         let expected = entry.get("identity").and_then(|v| serde_json::from_value::<brand::ProcessIdentity>(v.clone()).ok());
@@ -644,10 +686,19 @@ fn reap_orphaned_sidecars() -> Result<(), String> {
             }
             continue;
         };
+        #[cfg(not(target_os = "windows"))]
         if brand::process_identity(expected.pid).is_none() && brand::process_present(expected.pid) != Some(false) {
             return Err(format!("Cannot verify previous service PID {}; no process or data was changed", expected.pid));
         }
-        if brand::same_process(&expected) && !terminate_verified_process(&expected) {
+        #[cfg(target_os = "windows")]
+        let is_owned = brand::compare_process(&expected).ok_or_else(||
+            format!("Cannot verify previous service PID {}; close it before restarting. No process or data was changed", expected.pid))?;
+        #[cfg(not(target_os = "windows"))]
+        let is_owned = brand::same_process(&expected);
+        if is_owned { owned.push(expected); }
+    }
+    for expected in owned {
+        if !terminate_verified_process(&expected) {
             return Err(format!("Owned residual service {} could not be stopped; no files were replaced", expected.pid));
         }
     }
@@ -907,6 +958,7 @@ fn process_is_sidecar(pid: u32, name: &str) -> bool {
 
 /// Terminate a process by PID using the platform-native killer
 /// (`taskkill /F` on Windows, `kill` on Unix).
+#[cfg(any(not(target_os = "windows"), test))]
 fn kill_pid(pid: u32) {
     if cfg!(target_os = "windows") {
         sys_cmd("taskkill").args(["/F", "/PID", &pid.to_string()]).output().ok();
@@ -915,6 +967,12 @@ fn kill_pid(pid: u32) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn terminate_verified_process(expected: &brand::ProcessIdentity) -> bool {
+    brand::terminate_windows_process(expected)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn terminate_verified_process(expected: &brand::ProcessIdentity) -> bool {
     if !brand::same_process(expected) { return true; }
     kill_pid(expected.pid);
@@ -923,8 +981,7 @@ fn terminate_verified_process(expected: &brand::ProcessIdentity) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     if brand::same_process(expected) {
-        if cfg!(target_os = "windows") { kill_pid(expected.pid); }
-        else { sys_cmd("kill").args(["-KILL", &expected.pid.to_string()]).output().ok(); }
+        sys_cmd("kill").args(["-KILL", &expected.pid.to_string()]).output().ok();
     }
     !brand::same_process(expected)
 }
@@ -1022,6 +1079,7 @@ fn shutdown_sidecars() {
     let entries = {
         let _spawn = spawn_guard();
         SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        scheduling_control::clear();
         match SIDECAR_REGISTRY.lock() {
             Ok(mut reg) => std::mem::take(&mut *reg),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
@@ -1128,6 +1186,10 @@ fn prepare_port(
 /// A spawned sidecar, as the startup loop sees it.
 struct SpawnedSidecar {
     pid: u32,
+    // The creation identity can already be visible when /proc still reports
+    // the inherited executable image. Keep it for the post-readiness probe.
+    #[cfg(any(target_os = "linux", test))]
+    linux_launch_identity: Option<brand::ProcessIdentity>,
     /// Set once the process has exited. Lets us tell "died on startup" (almost
     /// always a lost bind race) from "still booting" without waiting out the
     /// 15s health timeout.
@@ -1148,6 +1210,7 @@ fn sidecar_exit_confirmed(entry: &SidecarEntry) -> bool {
 
 fn request_sidecar_stop(entry: &SidecarEntry) {
     if sidecar_exit_confirmed(entry) { return; }
+    #[cfg(not(target_os = "windows"))]
     if let Some(expected) = &entry.identity {
         if brand::same_process(expected) {
             println!("[shutdown] Signalling owned sidecar pid {} (port {})", expected.pid, entry.port);
@@ -1197,10 +1260,9 @@ mod spawned_handle_tests {
         std::thread::sleep(Duration::from_secs(30));
     }
 
-    #[test]
-    fn a_real_child_handle_is_reaped_without_any_os_identity_probe() {
+    fn waiting_child(label: &str) -> (PathBuf, SpawnedSidecar, ChildCleanup) {
         use tauri_plugin_shell::ShellExt;
-        let root = std::env::temp_dir().join(format!("uw-handle-test-{}-{}", std::process::id(), now_millis()));
+        let root = std::env::temp_dir().join(format!("{label}-{}-{}", std::process::id(), now_millis()));
         std::fs::create_dir_all(&root).unwrap();
         let app = tauri::test::mock_builder().plugin(tauri_plugin_shell::init())
             .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
@@ -1209,15 +1271,58 @@ mod spawned_handle_tests {
             .env("ULTRAWORK_HANDLE_PROBE_ROOT", root.to_string_lossy().to_string()).spawn().unwrap();
         let pid = handle.pid();
         let exited = watch_sidecar_exit_with("acp-client", rx, SidecarLog::open_in(root.clone(), "probe"));
-        let child = SpawnedSidecar { pid, exited: exited.clone(), child: Arc::new(Mutex::new(Some(handle))) };
-        let _cleanup = ChildCleanup(child.child.clone());
+        let child = SpawnedSidecar { pid, linux_launch_identity: None, exited, child: Arc::new(Mutex::new(Some(handle))) };
+        let cleanup = ChildCleanup(child.child.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !root.join("ready").exists() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
         assert!(root.join("ready").exists(), "owned fixture did not start");
-        let entry = SidecarEntry { name: "acp-client", port: 4099, pid: Some(pid), identity: None, child: Some(child.child.clone()), exited: Some(exited) };
+        (root, child, cleanup)
+    }
+
+    #[test]
+    fn a_real_child_handle_is_reaped_without_any_os_identity_probe() {
+        let (root, child, _cleanup) = waiting_child("uw-handle-test");
+        let entry = SidecarEntry { name: "acp-client", port: 4099, pid: Some(child.pid), identity: None, child: Some(child.child.clone()), exited: Some(child.exited.clone()) };
         assert!(!sidecar_exit_confirmed(&entry));
         assert!(stop_spawned_child(&child), "the original child handle must terminate it without a PID/name fallback");
         assert!(sidecar_exit_confirmed(&entry));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn linux_ready_identity_updates_only_the_original_live_registration() {
+        let (root, mut child, _cleanup) = waiting_child("uw-linux-identity-test");
+        let initial = brand::ProcessIdentity {
+            pid: child.pid,
+            executable: PathBuf::from("/usr/bin/mywork"),
+            parent_pid: Some(std::process::id()),
+            started_at: "101".into(),
+        };
+        child.linux_launch_identity = Some(initial.clone());
+        let sidecar = brand::ProcessIdentity {
+            executable: PathBuf::from("/usr/bin").join(packaged_sidecar_name("acp-client")),
+            ..initial
+        };
+        let entry = |name, handle| SidecarEntry { name, port: 4099, pid: Some(child.pid), identity: None, child: Some(handle), exited: Some(child.exited.clone()) };
+        let mut registry = [
+            entry("acp-client", Arc::new(Mutex::new(None))),
+            entry("channel-gateway", child.child.clone()),
+            entry("acp-client", child.child.clone()),
+        ];
+        let unrelated_birth = brand::ProcessIdentity { started_at: "102".into(), ..sidecar.clone() };
+        refresh_linux_sidecar_identity(&mut registry, "acp-client", &child, |_| Some(unrelated_birth));
+        assert!(registry.iter().all(|entry| entry.identity.is_none()), "a reused PID cannot adopt a newer process");
+
+        refresh_linux_sidecar_identity(&mut registry, "acp-client", &child, |pid| {
+            assert_eq!(pid, child.pid);
+            Some(sidecar.clone())
+        });
+        assert!(registry[0].identity.is_none(), "a different handle must not be updated");
+        assert!(registry[1].identity.is_none(), "a different sidecar must not be updated");
+        assert_eq!(registry[2].identity, Some(sidecar));
+
+        assert!(stop_spawned_child(&child));
+        refresh_linux_sidecar_identity(&mut registry, "acp-client", &child, |_| panic!("a stopped child must not be probed"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1277,6 +1382,7 @@ fn runtime_parent_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)>
     std::env::vars_os().filter(|(key, value)| {
         let key = key.to_string_lossy();
         !BUILD_ONLY_ENV_KEYS.contains(&key.as_ref())
+            && key != scheduling_control::BOOTSTRAP_ENV
             && !(key == "CARGO_TARGET_DIR" && build_target.as_ref() == Some(value))
     }).collect()
 }
@@ -1292,6 +1398,45 @@ fn packaged_sidecar_name(name: &str) -> String {
     packaged_sidecar_name_for(name, &identity.namespace, identity.is_default, cfg!(target_os = "linux"))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_packaged_process_identity(
+    identity: brand::ProcessIdentity,
+    pid: u32,
+    expected_image: &str,
+) -> Option<brand::ProcessIdentity> {
+    (identity.pid == pid
+        && identity.parent_pid == Some(std::process::id())
+        && identity.executable.file_name() == Some(std::ffi::OsStr::new(expected_image)))
+        .then_some(identity)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refresh_linux_sidecar_identity(
+    registry: &mut [SidecarEntry],
+    name: &str,
+    child: &SpawnedSidecar,
+    probe: impl FnOnce(u32) -> Option<brand::ProcessIdentity>,
+) {
+    let Some(launch) = &child.linux_launch_identity else { return };
+    if launch.pid != child.pid || launch.parent_pid != Some(std::process::id()) { return; }
+    let Some(entry) = registry.iter_mut().find(|entry| {
+        entry.name == name && entry.pid == Some(child.pid)
+            && entry.child.as_ref().is_some_and(|handle| std::sync::Arc::ptr_eq(handle, &child.child))
+            && entry.exited.as_ref().is_some_and(|exited| std::sync::Arc::ptr_eq(exited, &child.exited))
+    }) else { return };
+    let Ok(handle) = child.child.lock() else { return };
+    if handle.as_ref().is_none_or(|handle| handle.pid() != child.pid) || sidecar_exit_confirmed(entry) { return; }
+    let expected_image = packaged_sidecar_name(name);
+    let candidate = probe(child.pid)
+        .filter(|identity| identity.started_at == launch.started_at)
+        .and_then(|identity| linux_packaged_process_identity(identity, child.pid, &expected_image));
+    if let Some(candidate) = candidate {
+        if !sidecar_exit_confirmed(entry) {
+            entry.identity = Some(candidate);
+        }
+    }
+}
+
 #[cfg(test)]
 mod packaged_sidecar_tests {
     use super::*;
@@ -1304,6 +1449,27 @@ mod packaged_sidecar_tests {
             assert_ne!(packaged_sidecar_name_for(role, "mywork", false, true), packaged_sidecar_name_for(role, "secondwork", false, true));
             assert_eq!(packaged_sidecar_name_for(role, "mywork", false, false), role, "macOS and Windows retain their app-local names");
         }
+    }
+
+    #[test]
+    fn linux_spawn_identity_requires_the_exact_exec_image_and_original_child() {
+        let expected = packaged_sidecar_name_for("acp-client", "mywork", false, true);
+        let pid = 100;
+        let probe = |executable: &str, candidate_pid, parent_pid| brand::ProcessIdentity {
+            pid: candidate_pid,
+            executable: PathBuf::from(executable),
+            started_at: "101".into(),
+            parent_pid,
+        };
+        let host = Some(std::process::id());
+        let packaged = format!("/usr/bin/{expected}");
+        assert!(linux_packaged_process_identity(probe(&packaged, pid, host), pid, &expected).is_some());
+        assert!(linux_packaged_process_identity(probe("/usr/bin/mywork", pid, host), pid, &expected).is_none(),
+            "Linux can report the inherited host image before this child executes the sidecar");
+        assert!(linux_packaged_process_identity(probe("/usr/bin/acp-client", pid, host), pid, &expected).is_none());
+        assert!(linux_packaged_process_identity(probe(&format!("{packaged}-different"), pid, host), pid, &expected).is_none());
+        assert!(linux_packaged_process_identity(probe(&packaged, pid + 1, host), pid, &expected).is_none());
+        assert!(linux_packaged_process_identity(probe(&packaged, pid, None), pid, &expected).is_none());
     }
 }
 
@@ -1330,7 +1496,13 @@ fn spawn_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry>>(
         .map_err(|e| format!("Failed to spawn {}: {}", name, e))?;
     let pid = child.pid();
     // Dropping CommandChild does not kill the OS process — it continues running.
-    Ok(SpawnedSidecar { pid, exited: watch_sidecar_exit(name, rx), child: std::sync::Arc::new(Mutex::new(Some(child))) })
+    Ok(SpawnedSidecar {
+        pid,
+        #[cfg(any(target_os = "linux", test))]
+        linux_launch_identity: if cfg!(target_os = "linux") { brand::process_identity(pid) } else { None },
+        exited: watch_sidecar_exit(name, rx),
+        child: std::sync::Arc::new(Mutex::new(Some(child))),
+    })
 }
 
 // ── Sidecar log capture ────────────────────────────────────────────
@@ -1642,7 +1814,6 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
     let max_wait = Duration::from_secs(15);
     let fixed = fixed_ports();
     let mut last_error = String::new();
-
     for attempt in 1..=MAX_START_ATTEMPTS {
         // Quitting mid-boot is reachable now that startup does not block the event
         // loop. Bail before spawning anything the shutdown pass can no longer see.
@@ -1683,15 +1854,51 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
         // the fork and the push, so every child we create is either in the set shutdown
         // drains, or refused before it exists. Re-check the barrier *inside* the lock —
         // the check above is only a cheap early-out, and shutdown may have started since.
+        let mut scheduler_control = if name == "acp-client" && health_auth.is_some() {
+            match scheduling_control::Bootstrap::new() {
+                Ok(bootstrap) => Some(bootstrap),
+                Err(error) => {
+                    eprintln!("[scheduler] {error}");
+                    None
+                }
+            }
+        } else { None };
+        let delivery = if matches!(name, "acp-client" | "channel-gateway") && health_auth.is_some() {
+            scheduling_control::delivery_control()
+        } else { None };
+        let control_frame = if let Some(bootstrap) = &scheduler_control {
+            Some(bootstrap.line_with_delivery(delivery))
+        } else if name == "channel-gateway" {
+            delivery.map(|token| scheduling_control::control_line(None, Some(token)))
+        } else { None };
         let child = {
             let _spawn = spawn_guard();
             if shutting_down() {
                 return Err(format!("{} not started: app is shutting down", name));
             }
             publish_sidecar_port(shell_host, name, port);
-            let child = spawn_sidecar(shell_host, name, &args_for(port), &env_for(port))?;
+            let mut env = env_for(port);
+            if control_frame.is_some() {
+                env.push((scheduling_control::BOOTSTRAP_ENV.into(), scheduling_control::BOOTSTRAP_MODE.into()));
+            }
+            let child = spawn_sidecar(shell_host, name, &args_for(port), &env)?;
             if let Ok(mut reg) = SIDECAR_REGISTRY.lock() {
-                reg.push(SidecarEntry { name, port, pid: Some(child.pid), identity: brand::process_identity(child.pid), child: Some(child.child.clone()), exited: Some(child.exited.clone()) });
+                #[cfg(target_os = "linux")]
+                let identity = child.linux_launch_identity.clone().and_then(|identity| {
+                    linux_packaged_process_identity(identity, child.pid, &packaged_sidecar_name(name))
+                });
+                #[cfg(not(target_os = "linux"))]
+                let identity = brand::process_identity(child.pid);
+                reg.push(SidecarEntry { name, port, pid: Some(child.pid), identity, child: Some(child.child.clone()), exited: Some(child.exited.clone()) });
+            }
+            if let Some(frame) = &control_frame {
+                let sent = child.child.lock().ok().and_then(|mut handle| {
+                    handle.as_mut().map(|process| process.write(frame).is_ok())
+                }).unwrap_or(false);
+                if !sent {
+                    eprintln!("[scheduler] Could not send scheduled control to the owned {name} child.");
+                    scheduler_control = None;
+                }
             }
             child
         };
@@ -1708,6 +1915,23 @@ fn start_sidecar<T: tauri_plugin_shell::ShellExt<tauri::Wry> + tauri::Emitter<ta
                     last_error = format!("{} health response belongs to another process on port {}", name, port);
                     if fixed { return Err(last_error); }
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _spawn = spawn_guard();
+                    if !shutting_down() {
+                        if let Ok(mut reg) = SIDECAR_REGISTRY.lock() {
+                            refresh_linux_sidecar_identity(&mut reg, name, &child, brand::process_identity);
+                        }
+                    }
+                }
+                if let (Some(bootstrap), Some(auth)) = (scheduler_control, health_auth) {
+                    let _spawn = spawn_guard();
+                    if !shutting_down() {
+                        if let Err(error) = scheduling_control::publish(bootstrap, auth, port, child.pid, child.exited.clone()) {
+                            eprintln!("[scheduler] {error}");
+                        }
+                    }
                 }
                 println!("{} ready on port {} (pid {})", name, port, child.pid);
                 write_ports_json();
@@ -7281,12 +7505,15 @@ fn boot_sidecars(app: tauri::AppHandle) {
                 ]
             },
         ) {
+            finish_gateway_startup(GatewayStartup::Failed);
             eprintln!("Channel Gateway startup failed: {}", e);
             use tauri::Emitter;
             let _ = gw_handle.emit(
                 "sidecar-startup-failed",
                 serde_json::json!({ "name": "channel-gateway", "error": e }),
             );
+        } else {
+            finish_gateway_startup(GatewayStartup::Ready(sidecar_ports().gateway));
         }
     });
 
@@ -7330,7 +7557,7 @@ fn boot_sidecars(app: tauri::AppHandle) {
     let acp_auth_header = auth_header.clone();
     std::thread::spawn(move || {
         let acp_path = rich_path();
-        if let Err(e) = start_sidecar(
+        let started = start_sidecar(
             &acp_handle,
             "acp-client",
             ACP_PORT,
@@ -7351,7 +7578,9 @@ fn boot_sidecars(app: tauri::AppHandle) {
                     ("OPENCODE_BASE_URL".into(), acp_opencode_url.clone()),
                 ]
             },
-        ) {
+        );
+        scheduling_control::finish_startup();
+        if let Err(e) = started {
             eprintln!("ACP Client startup failed: {}", e);
             use tauri::Emitter;
             let _ = acp_handle.emit(
@@ -7428,6 +7657,11 @@ pub fn run() {
             get_sidecar_path,
             get_sidecar_credentials,
             get_sidecar_ports,
+            wait_for_channel_gateway,
+            opencode_profile::get_opencode_profile,
+            opencode_profile::save_opencode_profile,
+            opencode_profile::import_opencode_profile,
+            scheduling_control::scheduling_request,
             get_boot_status,
             get_startup_status,
             retry_startup,

@@ -94,9 +94,8 @@ try {
   await page.screenshot({ path: SHOT })
   console.log(`[shot] ${SHOT}`)
 
-  // Reveal the sidebar search input (2nd action button) so its font is
-  // measurable — part of the 13px chrome consistency check.
-  await page.locator("aside").first().locator("nav button").nth(1).click().catch(() => {})
+  // Reveal the sidebar search input for the 13px chrome consistency check.
+  await page.locator("aside").first().getByRole("button", { name: /^(Search|搜索|搜尋)$/ }).click()
   await page.waitForTimeout(400)
 
   const m = await page.evaluate(() => {

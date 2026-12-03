@@ -8,6 +8,7 @@
 // - Fix 3: every outbound request is tracked and batch-rejected on exit.
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
@@ -25,7 +26,7 @@ import type {
   WriteTextFileRequest,
   WriteTextFileResponse,
 } from "@agentclientprotocol/sdk"
-import type { ACPAgentConfig, ACPAgentStatus, UwSSEEvent } from "./types.js"
+import type { ACPAgentConfig, ACPAgentStatus, UwPermissionRequest, UwSSEEvent } from "./types.js"
 import { configFile } from "./config-paths.js"
 import { brandPaths, brandEnvironment, managedBrandArguments } from "@agent/brand/node"
 import { permissionDisplay } from "./permission-label.js"
@@ -45,6 +46,7 @@ const REPLAY_MAX_MS = 5_000
 // Unanswered permission requests deny by default (safety default, W3).
 // Read lazily so tests can shrink it via env after module load.
 const permissionTimeoutMs = () => Number(process.env.ACP_PERMISSION_TIMEOUT_MS ?? 300_000)
+export const SCHEDULED_PERMISSION_WAIT_BUDGET_MS = 30 * 60_000
 // Three-phase shutdown grace periods (acpx constants, W5).
 const STDIN_GRACE_MS = 100
 const SIGTERM_GRACE_MS = 1500
@@ -172,11 +174,38 @@ interface PendingRequest {
 }
 
 interface PendingPermission {
-  id: string
-  emitSessionId: string
+  request: UwPermissionRequest
   options: PermissionOption[]
   resolve: (response: RequestPermissionResponse) => void
-  timer: ReturnType<typeof setTimeout>
+  timer?: ReturnType<typeof setTimeout>
+  deadlineAt?: number
+  scheduled?: ScheduledPrompt
+}
+
+interface ScheduledPrompt {
+  cancelling: boolean
+  delegateDeadlineAt?: number
+  pendingCount: number
+  waitedMs: number
+  wait?: { wall: number; monotonic: number; elapsed: number }
+}
+
+export type ScheduledPermissionTiming = {
+  state: "active" | "waiting" | "expired"
+  waitedMs: number
+  waitingSince?: number
+  deadlineAt?: number
+}
+
+function sampleScheduledWait(prompt: ScheduledPrompt): number {
+  const wait = prompt.wait
+  if (!wait) return prompt.waitedMs
+  // Wall time covers sleep. After a clock rollback, monotonic time continues
+  // from the last elapsed reading instead of restarting at this wait's origin.
+  const monotonic = performance.now()
+  wait.elapsed = Math.max(wait.elapsed + Math.max(0, monotonic - wait.monotonic), Date.now() - wait.wall)
+  wait.monotonic = monotonic
+  return Math.min(SCHEDULED_PERMISSION_WAIT_BUDGET_MS, prompt.waitedMs + wait.elapsed)
 }
 
 export type PermissionReply = "once" | "always" | "reject"
@@ -196,8 +225,8 @@ export class ACPConnection {
   /** Sessions whose session/load replay is being suppressed (W4b). */
   private replaying = new Map<string, { lastUpdateAt: number }>()
   private pendingPermissions = new Map<string, PendingPermission>()
-  private permSeq = 0
   private activePrompts = new Set<string>()
+  private scheduledPrompts = new Map<string, ScheduledPrompt>()
   /** Idle-guard state per in-flight prompt: last activity + running tools + TTFB flag. */
   private promptActivity = new Map<
     string,
@@ -391,12 +420,18 @@ export class ACPConnection {
     return this.shapers.has(sessionId)
   }
 
+  processId(): number | undefined {
+    return this.proc?.pid
+  }
+
   /**
    * `opts.systemPrefix` (fallback system-prompt delivery for agents without
    * _meta.systemPrompt) goes only onto the wire — the shaped user echo keeps
    * the clean text so the UI never renders the instructions.
    */
-  async prompt(sessionId: string, text: string, opts?: { systemPrefix?: string }): Promise<StopReason> {
+  async prompt(sessionId: string, text: string, opts?: {
+    systemPrefix?: string; scheduledMessageId?: string; delegateDeadlineAt?: number
+  }): Promise<StopReason> {
     const conn = this.requireConnection()
     const shaper = this.shapers.get(sessionId)
     if (!shaper) throw new Error(`Unknown session: ${sessionId}`)
@@ -406,7 +441,10 @@ export class ACPConnection {
     if (this.activePrompts.has(sessionId)) throw new Error(`Session already has an in-flight prompt: ${sessionId}`)
 
     const wireText = opts?.systemPrefix ? `${opts.systemPrefix}\n\n${text}` : text
-    shaper.startTurn(text)
+    const scheduled = opts?.scheduledMessageId
+    if (scheduled) this.scheduledPrompts.set(sessionId, {
+      cancelling: false, pendingCount: 0, waitedMs: 0, delegateDeadlineAt: opts?.delegateDeadlineAt,
+    })
     this.activePrompts.add(sessionId)
     const activity = {
       last: Date.now(),
@@ -418,6 +456,7 @@ export class ACPConnection {
     this.promptActivity.set(sessionId, activity)
     let idleTimer: ReturnType<typeof setInterval> | undefined
     try {
+      shaper.startTurn(text, scheduled)
       const promptPromise = this.runRequest(() =>
         conn.prompt({ sessionId, prompt: [{ type: "text", text: wireText }] }),
       )
@@ -433,6 +472,9 @@ export class ACPConnection {
       const ttfbTimeoutMs = promptTtfbTimeoutMs()
       const toolSilenceMaxMs = promptToolSilenceMaxMs()
       const idlePromise = new Promise<never>((_, reject) => {
+        // The scheduler owns the active and interactive budgets for these
+        // turns. Wait for the adapter's RPC even after requesting scoped stop.
+        if (scheduled) return
         idleTimer = setInterval(() => {
           // "In tool" spans BOTH the argument-streaming window (pending, silent
           // by design — ADR-049) and execution (in_progress).
@@ -465,11 +507,17 @@ export class ACPConnection {
       if (idleTimer) clearInterval(idleTimer)
       this.promptActivity.delete(sessionId)
       this.activePrompts.delete(sessionId)
+      if (scheduled) {
+        this.scheduledPrompts.delete(sessionId)
+        this.cancelPermissionsFor(sessionId)
+      }
     }
   }
 
   async cancel(sessionId: string): Promise<void> {
     const conn = this.requireConnection()
+    const scheduled = this.scheduledPrompts.get(sessionId)
+    if (scheduled) scheduled.cancelling = true
     // A cancelled turn must answer outstanding permission RPCs with
     // "cancelled" (ACP contract) before the agent reports its stop reason.
     this.cancelPermissionsFor(sessionId)
@@ -477,12 +525,31 @@ export class ACPConnection {
   }
 
   /** Resolve a suspended permission request. Returns false if unknown. */
-  replyPermission(permissionId: string, reply: PermissionReply): boolean {
+  replyPermission(permissionId: string, reply: PermissionReply, sessionId?: string): boolean {
+    const pending = this.pendingPermissions.get(permissionId)
+    if (sessionId !== undefined && pending?.request.sessionID !== sessionId) return false
     return this.resolvePermission(permissionId, reply)
   }
 
-  hasPendingPermission(permissionId: string): boolean {
-    return this.pendingPermissions.has(permissionId)
+  scheduledPermissionTiming(acpSessionId: string): ScheduledPermissionTiming | undefined {
+    const scheduled = this.scheduledPrompts.get(acpSessionId)
+    if (!scheduled) return
+    const waitedMs = Math.floor(sampleScheduledWait(scheduled))
+    if (waitedMs >= SCHEDULED_PERMISSION_WAIT_BUDGET_MS) return { state: "expired", waitedMs }
+    if (!scheduled.wait) return { state: "active", waitedMs }
+    return { state: "waiting", waitedMs, waitingSince: scheduled.wait.wall,
+      deadlineAt: Date.now() + SCHEDULED_PERMISSION_WAIT_BUDGET_MS - waitedMs }
+  }
+
+  permissionsFor(sessionId: string): UwPermissionRequest[] {
+    return [...this.pendingPermissions.values()]
+      .map((pending) => pending.request)
+      .filter((request) => request.sessionID === sessionId)
+  }
+
+  permissionDeadline(sessionId: string, permissionId: string): number | undefined {
+    const pending = this.pendingPermissions.get(permissionId)
+    return pending?.request.sessionID === sessionId ? pending.deadlineAt : undefined
   }
 
   async disconnect(): Promise<void> {
@@ -602,11 +669,25 @@ export class ACPConnection {
     }
   }
 
-  private resolvePermission(permissionId: string, reply: PermissionReply): boolean {
+  private forgetPermission(pending: PendingPermission, repliedAtWait?: number): void {
+    this.pendingPermissions.delete(pending.request.id)
+    clearTimeout(pending.timer)
+    const scheduled = pending.scheduled
+    if (scheduled && --scheduled.pendingCount === 0) {
+      scheduled.waitedMs = repliedAtWait ?? sampleScheduledWait(scheduled)
+      scheduled.wait = undefined
+    }
+  }
+
+  private resolvePermission(permissionId: string, reply: PermissionReply, timeout = false): boolean {
     const pending = this.pendingPermissions.get(permissionId)
     if (!pending) return false
-    this.pendingPermissions.delete(permissionId)
-    clearTimeout(pending.timer)
+    const scheduled = pending.scheduled
+    const waitedMs = scheduled ? sampleScheduledWait(scheduled) : undefined
+    if (scheduled?.cancelling || (waitedMs !== undefined && waitedMs >= SCHEDULED_PERMISSION_WAIT_BUDGET_MS)) return false
+    if (!timeout && pending.deadlineAt !== undefined && Date.now() >= pending.deadlineAt) return false
+    // End the wait at the same instant used to authorize the reply.
+    this.forgetPermission(pending, waitedMs)
 
     const pick = (...kinds: PermissionOption["kind"][]): PermissionOption | undefined => {
       for (const kind of kinds) {
@@ -627,9 +708,9 @@ export class ACPConnection {
         ? { outcome: { outcome: "selected", optionId: option.optionId } }
         : { outcome: { outcome: "cancelled" } },
     )
-    this.onEvent(pending.emitSessionId, {
+    this.onEvent(pending.request.sessionID, {
       type: "permission.replied",
-      properties: { id: permissionId, sessionID: pending.emitSessionId },
+      properties: { id: permissionId, sessionID: pending.request.sessionID },
     })
     return true
   }
@@ -638,25 +719,25 @@ export class ACPConnection {
   private cancelPermissionsFor(acpSessionId: string): void {
     const emitSessionId = this.emitIds.get(acpSessionId) ?? acpSessionId
     for (const pending of [...this.pendingPermissions.values()]) {
-      if (pending.emitSessionId !== emitSessionId) continue
-      this.pendingPermissions.delete(pending.id)
-      clearTimeout(pending.timer)
+      const { id, sessionID } = pending.request
+      if (sessionID !== emitSessionId) continue
+      this.forgetPermission(pending)
       pending.resolve({ outcome: { outcome: "cancelled" } })
-      this.onEvent(pending.emitSessionId, {
+      this.onEvent(sessionID, {
         type: "permission.replied",
-        properties: { id: pending.id, sessionID: pending.emitSessionId },
+        properties: { id, sessionID },
       })
     }
   }
 
   private cancelAllPermissions(): void {
     for (const pending of [...this.pendingPermissions.values()]) {
-      this.pendingPermissions.delete(pending.id)
-      clearTimeout(pending.timer)
+      const { id, sessionID } = pending.request
+      this.forgetPermission(pending)
       pending.resolve({ outcome: { outcome: "cancelled" } })
-      this.onEvent(pending.emitSessionId, {
+      this.onEvent(sessionID, {
         type: "permission.replied",
-        properties: { id: pending.id, sessionID: pending.emitSessionId },
+        properties: { id, sessionID },
       })
     }
   }
@@ -722,34 +803,35 @@ export class ACPConnection {
       // requests deny after PERMISSION_TIMEOUT_MS; cancel/exit deny too.
       requestPermission: async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
         const emitSessionId = this.emitIds.get(params.sessionId) ?? params.sessionId
-        const id = `acp_perm_${emitSessionId}_${this.permSeq++}`
+        const id = `acp_perm_${randomUUID()}`
+        const scheduled = this.scheduledPrompts.get(params.sessionId)
         // Drain queued frames first. Some agents omit kind; Codex's MCP
         // permission frame omits the structured input/title and only carries
         // execute + an opaque exec ID. The same tool_call already has them.
         await this.updateChain.catch(() => {})
+        if (scheduled && (scheduled.cancelling || scheduled !== this.scheduledPrompts.get(params.sessionId) ||
+            (scheduled.delegateDeadlineAt !== undefined && Date.now() >= scheduled.delegateDeadlineAt) ||
+            sampleScheduledWait(scheduled) >= SCHEDULED_PERMISSION_WAIT_BUDGET_MS)) {
+          return { outcome: { outcome: "cancelled" } }
+        }
         const known = this.shapers.get(params.sessionId)?.toolCall(params.toolCall.toolCallId)
         const { permission, pattern, metadata } = permissionDisplay(params.toolCall, known)
+        const request: UwPermissionRequest = {
+          id, sessionID: emitSessionId, permission, patterns: pattern ? [pattern] : [], metadata, always: [],
+        }
 
         return new Promise<RequestPermissionResponse>((resolve) => {
-          const timer = setTimeout(() => this.resolvePermission(id, "reject"), permissionTimeoutMs())
-          this.pendingPermissions.set(id, {
-            id,
-            emitSessionId,
-            options: params.options,
-            resolve,
-            timer,
-          })
-          this.onEvent(emitSessionId, {
-            type: "permission.asked",
-            properties: {
-              id,
-              sessionID: emitSessionId,
-              permission,
-              patterns: pattern ? [pattern] : [],
-              metadata,
-              always: [],
-            },
-          })
+          if (scheduled && ++scheduled.pendingCount === 1) {
+            scheduled.wait = { wall: Date.now(), monotonic: performance.now(), elapsed: 0 }
+          }
+          const nativeWait = permissionTimeoutMs()
+          const deadlineAt = scheduled?.delegateDeadlineAt === undefined ? undefined
+            : Math.min(scheduled.delegateDeadlineAt, Date.now() + nativeWait)
+          const timer = deadlineAt !== undefined
+            ? setTimeout(() => this.resolvePermission(id, "reject", true), Math.max(0, deadlineAt - Date.now()))
+            : scheduled ? undefined : setTimeout(() => this.resolvePermission(id, "reject"), nativeWait)
+          this.pendingPermissions.set(id, { request, options: params.options, resolve, timer, scheduled, deadlineAt })
+          this.onEvent(emitSessionId, { type: "permission.asked", properties: request })
         })
       },
       // fs capabilities are not advertised; reject defensively if called anyway.

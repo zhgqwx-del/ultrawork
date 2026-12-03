@@ -74,9 +74,11 @@ const highlightedIndex = () =>
 async function openMenu(text = "/") {
   fireEvent.change(textarea(), { target: { value: text } })
   await waitFor(() => expect(rows().length).toBeGreaterThan(0))
-  // One row means the arrows are a no-op (selection wraps to itself), so there is
-  // nothing observable to probe with — and nothing to race, either.
-  if (rows().length < 2) return
+  // One row wraps to itself. A consumed key still proves the listener is ready.
+  if (rows().length < 2) {
+    await waitFor(() => expect(fireEvent.keyDown(textarea(), { key: "ArrowDown" })).toBe(false))
+    return
+  }
   await waitFor(() => {
     fireEvent.keyDown(textarea(), { key: "ArrowDown" })
     expect(highlightedIndex()).toBe(1)
