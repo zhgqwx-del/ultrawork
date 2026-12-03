@@ -26,6 +26,11 @@ on:
         type: choice
         options: [linux, windows]
         default: linux
+      installer_check:
+        description: Startup or Fedora RPM verification for an existing artifact
+        type: choice
+        options: [startup, rpm]
+        default: startup
       windows_installer_format:
         description: Windows installer format for a verification-only run
         type: choice
@@ -298,7 +303,7 @@ jobs:
     name: recheck ${{ inputs.installer_platform }} installer (${{ matrix.brand }})
     if: github.event_name == 'workflow_dispatch' && inputs.installer_artifact_run != ''
     runs-on: ${{ inputs.installer_platform == 'windows' && (inputs.windows_verification_runner || 'windows-latest') || 'ubuntu-22.04' }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.installer_platform == 'linux' && 25 || 15 }}
     permissions:
       actions: read
       contents: read
@@ -315,7 +320,13 @@ jobs:
           SOURCE_SHA: ${{ inputs.artifact_sha }}
           REPO_ID: ${{ github.repository_id }}
           ARTIFACT: ${{ matrix.brand }}-${{ inputs.installer_platform }}-x64
+          INSTALLER_PLATFORM: ${{ inputs.installer_platform }}
+          INSTALLER_CHECK: ${{ inputs.installer_check }}
         run: |
+          if [[ "$INSTALLER_CHECK" == rpm && "$INSTALLER_PLATFORM" != linux ]]; then
+            echo '::error::RPM verification requires installer_platform=linux.'
+            exit 1
+          fi
           [[ "$SOURCE_RUN" =~ ^[1-9][0-9]{0,14}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::Provide a manual Release run ID and its full commit SHA."
             exit 1
@@ -360,11 +371,14 @@ jobs:
           path: ${{ runner.temp }}/uw-msi-diagnostics
           if-no-files-found: ignore
       - name: Install candidate and verify Linux startup
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && inputs.installer_check != 'rpm'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth dbus-x11
           xvfb-run -a dbus-run-session -- bun run --bun scripts/verify-release-install.ts "$RUNNER_TEMP/install-artifact"
+      - name: Install RPM and verify Fedora startup
+        if: runner.os == 'Linux' && inputs.installer_check == 'rpm'
+        run: bash scripts/verify-release-rpm.sh "$RUNNER_TEMP/install-artifact"
 
   # Version tags (v*) get a real GitHub Release page with every installer
   # attached. workflow_dispatch runs stay artifact-only (verification builds).

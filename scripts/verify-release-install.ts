@@ -11,6 +11,7 @@ import path from "node:path"
 import { parseBrandIdentity } from "../packages/core/brand/src/index"
 import { parseRuntimeBrandContext } from "../packages/core/brand/src/node"
 import { packagedSidecarName } from "./brand-sidecars"
+import { verifyRpmInstall } from "./verify-release-rpm"
 
 const [directory, ...extra] = process.argv.slice(2)
 assert(directory && extra.length === 0, "Usage: verify-release-install.ts <brand artifact directory>")
@@ -81,7 +82,7 @@ function runMsi(action: "install" | "uninstall", installer: string, log: string)
     "/qn", "/norestart", "/l*v!", log], { stdio: "ignore", windowsHide: true })
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      try { child.kill() } finally {
+      try { child.kill() } catch (error) { console.error(error) } finally {
         child.unref()
         reject(new Error(`MSI ${action} exceeded ${timeout / 1000}s (client PID ${child.pid})`))
       }
@@ -268,10 +269,16 @@ async function probeInstalledHost(executable: string, variant: string) {
 }
 
 async function linuxInstall() {
+  const format = process.env.ULTRAWORK_VERIFY_LINUX_FORMAT || "deb"
+  assert(format === "deb" || format === "rpm", "Expected deb or rpm for Linux installer verification")
+  const executable = path.join("/usr/bin", mainName)
+  if (format === "rpm") {
+    await verifyRpmInstall(await packageFile(/\.rpm$/), executable, run, probeInstalledHost)
+    return
+  }
   const file = await packageFile(/\.deb$/)
   const name = run("dpkg-deb", ["--field", file, "Package"], true)
   assert.match(name, /^[a-z0-9][a-z0-9.+-]+$/)
-  const executable = path.join("/usr/bin", mainName)
   assert(!existsSync(executable), `Installer executable already present: ${executable}`)
   run("sudo", ["apt-get", "install", "-y", file])
   try {
@@ -310,7 +317,13 @@ async function windowsInstall() {
       mkdirSync(diagnostics, { recursive: true })
       trace("verifying installer size and SHA-256")
     }
-    const installer = await packageFile(pattern, msi ? AbortSignal.timeout(30_000) : undefined)
+    let installer: string
+    try {
+      installer = await packageFile(pattern, msi ? AbortSignal.timeout(30_000) : undefined)
+    } catch (error) {
+      if (msi) trace(String(error))
+      throw error
+    }
     // WiX may reuse the user's last NSIS directory after an NSIS uninstall.
     const executables = (msi ? [msiDir, nsisDir] : [nsisDir]).map((folder) => path.join(folder, `${mainName}.exe`))
     const uninstaller = path.join(nsisDir, "uninstall.exe")
@@ -321,8 +334,7 @@ async function windowsInstall() {
         trace(`install command started for ${path.basename(installer)}`)
         await runMsi("install", installer, installLog)
         trace("install command exited successfully")
-      }
-      else run(installer, ["/S"])
+      } else run(installer, ["/S"])
     } catch (error) {
       if (msi) trace(String(error))
       throw error
@@ -355,7 +367,7 @@ async function windowsInstall() {
         if (msi) trace("uninstall passed and installed executables were removed")
       } catch (error) {
         if (msi) trace(String(error))
-        if (!probeFailed) throw error
+        if (!probeFailed || !msi) throw error
         console.error(error)
       }
     }
