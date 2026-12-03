@@ -12,6 +12,9 @@ import { parseBrandIdentity } from "../packages/core/brand/src/index"
 import { parseRuntimeBrandContext } from "../packages/core/brand/src/node"
 import { packagedSidecarName } from "./brand-sidecars"
 import { verifyRpmInstall } from "./verify-release-rpm"
+import { createScheduledDesktopFixture } from "./verify-scheduled-desktop-fixture"
+import { createLinuxDesktopDriver } from "./verify-scheduled-desktop-linux"
+import { assertWindowsInteractiveDesktop, verifyWindowsDesktop } from "./verify-scheduled-desktop-windows"
 
 const [directory, ...extra] = process.argv.slice(2)
 assert(directory && extra.length === 0, "Usage: verify-release-install.ts <brand artifact directory>")
@@ -158,6 +161,17 @@ async function probeInstalledHost(executable: string, variant: string) {
   assert(!existsSync(appRoot), `Refusing to use a pre-existing app root: ${appRoot}`)
   const registryFile = path.join(appRoot, "run", "ports.json")
   const env = isolatedEnvironment(home, sandbox)
+  const verifyDesktop = process.env.ULTRAWORK_VERIFY_SCHEDULED_DESKTOP === "1"
+  if (verifyDesktop && windows) await assertWindowsInteractiveDesktop()
+  const desktop = verifyDesktop && !windows ? await createLinuxDesktopDriver(sandbox) : undefined
+  const workspace = path.join(sandbox, "scheduled-workspace")
+  const fixture = verifyDesktop ? createScheduledDesktopFixture({
+    brandId: identity.brandId, dataRoot: path.join(env.XDG_DATA_HOME!, identity.namespace), workspace,
+  }) : undefined
+  if (fixture) {
+    mkdirSync(workspace)
+    Object.assign(env, fixture.env)
+  }
   const child = spawn(executable, [], { cwd: sandbox, env, detached: !windows, stdio: ["ignore", "pipe", "pipe"] })
   let log = ""
   const append = (chunk: unknown) => { log = (log + String(chunk)).slice(-8000) }
@@ -239,6 +253,8 @@ async function probeInstalledHost(executable: string, variant: string) {
       assert.equal(forbidden.status, 403, "Shared Basic auth cannot read scheduled tasks")
     })
     console.log(`PASS ${variant}: installed ${identity.productName} launched all four sidecars and the scheduler`)
+    if (fixture && desktop) await desktop.verify(pid, fixture, identity.productName)
+    if (fixture && windows) await verifyWindowsDesktop(pid, fixture, identity.productName, identity.identifier)
     if (windows) run("taskkill.exe", ["/PID", String(pid), "/T", "/F"])
     else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
     await waitFor(`${variant} host and sidecar cleanup`, 15_000, () => {
@@ -255,6 +271,7 @@ async function probeInstalledHost(executable: string, variant: string) {
     if (existsSync(acpLog)) console.error(readFileSync(acpLog, "utf8").slice(-8000))
     throw error
   } finally {
+    fixture?.close()
     if (!clean) {
       if (windows && !exited()) spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 })
       if (!windows) {
@@ -264,6 +281,7 @@ async function probeInstalledHost(executable: string, variant: string) {
       child.stderr.destroy()
       child.unref()
     }
+    await desktop?.close()
     if (clean && windows) await removeFixture(appRoot)
   }
 }
@@ -293,7 +311,7 @@ async function linuxInstall() {
 
 async function windowsInstall() {
   const format = process.env.ULTRAWORK_VERIFY_WINDOWS_FORMAT || "all"
-  assert(format === "all" || format === "msi", "Expected all or msi for Windows installer verification")
+  assert(format === "all" || format === "msi" || format === "nsis", "Expected all, msi or nsis for Windows installer verification")
   const local = process.env.LOCALAPPDATA
   const global = process.env.ProgramW6432 ?? process.env.ProgramFiles
   assert(local && global, "Windows installer destinations are required")
@@ -312,6 +330,7 @@ async function windowsInstall() {
     ["MSI", /\.msi$/],
   ] as const) {
     if (format === "msi" && variant !== "MSI") continue
+    if (format === "nsis" && variant !== "NSIS") continue
     const msi = variant === "MSI"
     if (msi) {
       mkdirSync(diagnostics, { recursive: true })

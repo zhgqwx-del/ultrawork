@@ -27,9 +27,9 @@ on:
         options: [linux, windows]
         default: linux
       installer_check:
-        description: Startup or Fedora RPM verification for an existing artifact
+        description: Startup, Fedora RPM, or desktop session verification for an existing artifact
         type: choice
-        options: [startup, rpm]
+        options: [startup, rpm, desktop]
         default: startup
       windows_installer_format:
         description: Windows installer format for a verification-only run
@@ -358,7 +358,8 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 9
         env:
-          ULTRAWORK_VERIFY_WINDOWS_FORMAT: ${{ inputs.windows_installer_format }}
+          ULTRAWORK_VERIFY_WINDOWS_FORMAT: ${{ inputs.installer_check == 'desktop' && 'nsis' || inputs.windows_installer_format }}
+          ULTRAWORK_VERIFY_SCHEDULED_DESKTOP: ${{ inputs.installer_check == 'desktop' && '1' || '' }}
         run: |
           $session = (Get-Process -Id $PID).SessionId
           $shell = @(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session).Count
@@ -372,9 +373,14 @@ jobs:
           if-no-files-found: ignore
       - name: Install candidate and verify Linux startup
         if: runner.os == 'Linux' && inputs.installer_check != 'rpm'
+        env:
+          ULTRAWORK_VERIFY_SCHEDULED_DESKTOP: ${{ inputs.installer_check == 'desktop' && '1' || '' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth dbus-x11
+          if [[ "$ULTRAWORK_VERIFY_SCHEDULED_DESKTOP" == 1 ]]; then
+            sudo apt-get install -y openbox wmctrl x11-utils python3-dbus python3-gi xfce4-notifyd libayatana-appindicator3-1
+          fi
           xvfb-run -a dbus-run-session -- bun run --bun scripts/verify-release-install.ts "$RUNNER_TEMP/install-artifact"
       - name: Install RPM and verify Fedora startup
         if: runner.os == 'Linux' && inputs.installer_check == 'rpm'

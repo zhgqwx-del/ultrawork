@@ -459,3 +459,11 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 `2b6fa51f` 在远端 Windows 原生 Rust 作业通过 190 项，包括 Unicode 子进程路径、创建时间核对和同句柄终止。Ubuntu 桌面全套出现既有命令菜单的单项 Escape 竞态，测试夹具增加一条可观察的键盘监听就绪检查，保留关闭菜单和保留输入正文断言。该夹具修正不改变产品或安装包输入。
 
 `2b6fa51f` 的两品牌 macOS 安装包构建和两品牌 Ubuntu DEB 启动验收成功。Windows 常规及离线 NSIS 均实际启动两个品牌，各有四个侧车和就绪调度服务。MSI 静默安装返回成功，但验收脚本只探测 Program Files。Tauri WiX 安装器会复用 NSIS 卸载后保留的安装位置。脚本现核对允许的两个安装位置中恰好一个出现程序，再执行相同启动和卸载门禁。复验复用原 MSI、EXE 工件。
+
+## MyWork MSI 与 GitHub 原生桌面复验
+
+2026-12-02 PST。用验收提交 `118cd3ff` 和产品工件 `2b6fa51f` 复验 MyWork MSI。Windows Server 2022 runner 的 `msiexec` 安装约 3.6 秒，`C:\Program Files\MyWork\mywork.exe` 约 15 秒内启动四个侧车及调度服务，随后回收测试进程并卸载成功。此前两个 Windows runner 作业因超时未归档日志，仍无法定位旧超时具体阶段。 [通过作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006259472/job/143912089872) · [阶段诊断](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006259472/artifacts/15672371538)
+
+候选 `2b6fa51f` 的两品牌 RPM 校验 SHA-256 后，在 Fedora 44 x64 容器中以 DNF 实际安装。应用以普通用户启动，四个侧车和调度服务均就绪。SIGTERM 退出回收侧车与登记，随后 DNF 卸载成功。 [双品牌 RPM 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006468269)
+
+原生桌面复验用同一归档的 Windows EXE 和 Linux DEB，调用系统窗口关闭，读取实际定时回合，并对通知和托盘动作独立取证。GitHub 的虚拟会话未覆盖设备休眠及其他桌面外壳的兼容性。

@@ -18,7 +18,8 @@ export function assertModelBrandIdentity(messages: Array<{ role: string; content
   return name
 }
 
-export function brandModelFixture(workspaceFor: (namespace: string, scheduled: boolean) => string) {
+export function brandModelFixture(workspaceFor: (namespace: string, scheduled: boolean) => string,
+  onPrimaryPrompt?: (namespace: string, userMessages: unknown[]) => void) {
   const requests: Array<{ namespace: string; productName: string; team: boolean; tools: string[]; toolResults: number; called?: string; held?: true }> = []
   const failures: string[] = []
   const server = Bun.serve({
@@ -38,6 +39,7 @@ export function brandModelFixture(workspaceFor: (namespace: string, scheduled: b
         const scheduledTeam = body.messages?.some((message) => message.role === "user" && JSON.stringify(message.content).includes("probe:opencode-team-scheduled")) ?? false
         const results = body.messages?.filter((message) => message.role === "tool") ?? []
         const tools = body.tools?.map((tool) => tool.function.name) ?? []
+        if (tools.length) onPrimaryPrompt?.(namespace, (body.messages ?? []).filter((message) => message.role === "user").map(({ content }) => content))
         const stops = tools.length > 0 && body.messages?.some((message) =>
           message.role === "user" && JSON.stringify(message.content).includes("probe:scheduled-stop"))
         // OpenCode also asks its small model for titles/summaries using the
