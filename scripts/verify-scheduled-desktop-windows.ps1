@@ -11,13 +11,17 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class ScheduledDesktopWindows {
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X; public int Y; }
     [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(int flags, bool inherit, uint access);
     [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string kind, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extraInfo);
 }
@@ -31,32 +35,69 @@ function Get-WindowState([IntPtr] $Window) {
     return 'hidden'
 }
 
-function Find-Element([IntPtr] $Root, [string] $Name, [string] $AutomationId = '') {
-    if ($Root -eq [IntPtr]::Zero) { return $null }
-    $element = [System.Windows.Automation.AutomationElement]::FromHandle($Root)
-    $conditions = @()
-    if ($Name) {
-        $conditions += [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+function Get-TrayWindows([uint32] $ShellPid) {
+    foreach ($kind in 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow', 'TopLevelWindowForOverflowXamlIsland') {
+        $window = [IntPtr]::Zero
+        while ($true) {
+            $window = [ScheduledDesktopWindows]::FindWindowEx([IntPtr]::Zero, $window, $kind, [NullString]::Value)
+            if ($window -eq [IntPtr]::Zero) { break }
+            [uint32] $owner = 0
+            [void] [ScheduledDesktopWindows]::GetWindowThreadProcessId($window, [ref] $owner)
+            if ($owner -eq $ShellPid -and [ScheduledDesktopWindows]::IsWindowVisible($window)) {
+                [pscustomobject] @{ Handle = $window; Kind = $kind; Overflow = $kind -notlike 'Shell_*' }
+            }
+        }
     }
-    if ($AutomationId) {
-        $conditions += [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $AutomationId)
-    }
-    foreach ($condition in $conditions) {
-        $match = $element.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
-        if ($null -ne $match -and -not $match.Current.IsOffscreen) { return $match }
-    }
-    return $null
 }
 
-function Click-Element($Element) {
-    $point = $Element.GetClickablePoint()
-    if (-not [ScheduledDesktopWindows]::SetCursorPos([int] $point.X, [int] $point.Y)) {
+function Test-TrayAncestry($Element) {
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $node = $Element
+    for ($depth = 0; $null -ne $node -and $depth -lt 16; $depth++) {
+        $info = $node.Current
+        if ($info.ClassName -match '^(TrayNotifyWnd$|SystemTray\.)' -or
+            $info.AutomationId -match '^(SystemTrayFrame|NotifyIconStack|NotificationAreaIcons)$' -or
+            $info.Name -eq 'Notification Area') { return $true }
+        $node = $walker.GetParent($node)
+    }
+    return $false
+}
+
+function Get-TrayButtons($Surface) {
+    $element = [System.Windows.Automation.AutomationElement]::FromHandle($Surface.Handle)
+    $button = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $button)
+}
+
+function Get-ClickableTrayPoint($Surface, $Element) {
+    $info = $Element.Current
+    if ($info.IsOffscreen -or -not $info.IsEnabled) { return }
+    $rect = $info.BoundingRectangle
+    if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { return }
+    $point = New-Object 'ScheduledDesktopWindows+Point'
+    $point.X = [int] [Math]::Floor($rect.X + $rect.Width / 2)
+    $point.Y = [int] [Math]::Floor($rect.Y + $rect.Height / 2)
+    # A hidden, cloaked or occluded accessible element can still report bounds.
+    # Click only when native hit testing confirms the point is on this shell surface.
+    $hit = [ScheduledDesktopWindows]::WindowFromPoint($point)
+    if ([ScheduledDesktopWindows]::GetAncestor($hit, 2) -eq $Surface.Handle) { return $point }
+}
+
+function Click-TrayPoint($Point) {
+    if (-not [ScheduledDesktopWindows]::SetCursorPos($Point.X, $Point.Y)) {
         throw 'The runner could not move the pointer on its input desktop.'
     }
     [ScheduledDesktopWindows]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
     [ScheduledDesktopWindows]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+}
+
+function Focus-Tray {
+    # Windows+B gives keyboard focus to the notification area without reopening the app.
+    [ScheduledDesktopWindows]::keybd_event(0x5b, 0, 0, [UIntPtr]::Zero)
+    [ScheduledDesktopWindows]::keybd_event(0x42, 0, 0, [UIntPtr]::Zero)
+    [ScheduledDesktopWindows]::keybd_event(0x42, 0, 2, [UIntPtr]::Zero)
+    [ScheduledDesktopWindows]::keybd_event(0x5b, 0, 2, [UIntPtr]::Zero)
 }
 
 switch ($Action) {
@@ -93,23 +134,52 @@ switch ($Action) {
     }
     'tray' {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
-        $taskbar = [ScheduledDesktopWindows]::FindWindow('Shell_TrayWnd', $null)
-        $button = Find-Element $taskbar $Product
-        if ($null -eq $button) {
-            $overflow = Find-Element $taskbar 'Show hidden icons' 'SystemTrayIconOverflowButton'
-            if ($null -ne $overflow) { Click-Element $overflow }
-            $deadline = [DateTime]::UtcNow.AddSeconds(5)
-            do {
-                $flyout = [ScheduledDesktopWindows]::FindWindow('NotifyIconOverflowWindow', $null)
-                $button = Find-Element $flyout $Product
-                if ($null -eq $button) {
-                    $flyout = [ScheduledDesktopWindows]::FindWindow('TopLevelWindowForOverflowXamlIsland', $null)
-                    $button = Find-Element $flyout $Product
+        [uint32] $shellPid = 0
+        [void] [ScheduledDesktopWindows]::GetWindowThreadProcessId([ScheduledDesktopWindows]::GetShellWindow(), [ref] $shellPid)
+        if ($shellPid -eq 0) { throw 'The runner has no accessible Explorer shell for its tray.' }
+        $deadline = [DateTime]::UtcNow.AddSeconds(18)
+        $lastChevronClick = [DateTime]::MinValue
+        $windowDetails = @()
+        $lastError = 'none'
+        Focus-Tray
+        do {
+            $surfaces = @(Get-TrayWindows $shellPid)
+            $windowDetails = @()
+            $chevron = $null
+            foreach ($surface in $surfaces) {
+                $seen = @()
+                try {
+                    foreach ($button in (Get-TrayButtons $surface)) {
+                        $info = $button.Current
+                        $name = $info.Name
+                        $id = $info.AutomationId
+                        if ($seen.Count -lt 30) { $seen += "'$name' [$($info.ClassName)|$id|offscreen=$($info.IsOffscreen)]" }
+                        if ($name -eq $Product -and ($surface.Overflow -or (Test-TrayAncestry $button))) {
+                            $point = Get-ClickableTrayPoint $surface $button
+                            if ($null -ne $point) {
+                                Click-TrayPoint $point
+                                "Clicked '$name' in $($surface.Kind) HWND $($surface.Handle)"
+                                return
+                            }
+                        }
+                        if (-not $surface.Overflow -and $null -eq $chevron -and
+                            ($name -match '^(Show )?Hidden Icons?\b|^Notification\s*Chevron$' -or
+                             $id -match '^(SystemTrayIconOverflowButton|NotificationChevron)$')) {
+                            $chevron = Get-ClickableTrayPoint $surface $button
+                        }
+                    }
+                } catch [System.Windows.Automation.ElementNotAvailableException], [System.Runtime.InteropServices.COMException] {
+                    $lastError = $_.Exception.Message
                 }
-                if ($null -eq $button) { Start-Sleep -Milliseconds 250 }
-            } while ($null -eq $button -and [DateTime]::UtcNow -lt $deadline)
-        }
-        if ($null -eq $button) { throw "The installed $Product tray icon was not visible in the taskbar or overflow." }
-        Click-Element $button
+                $windowDetails += "$($surface.Kind) HWND $($surface.Handle): $($seen -join ', ')"
+            }
+            $overflowOpen = @($surfaces | Where-Object Overflow).Count -gt 0
+            if ($null -ne $chevron -and -not $overflowOpen -and ([DateTime]::UtcNow - $lastChevronClick).TotalSeconds -ge 3) {
+                Click-TrayPoint $chevron
+                $lastChevronClick = [DateTime]::UtcNow
+            }
+            Start-Sleep -Milliseconds 300
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw "The installed $Product tray icon was not clickable. Windows $([Environment]::OSVersion.Version); Explorer PID $shellPid; last UIA error: $lastError; shell windows: $($windowDetails -join '; ')"
     }
 }

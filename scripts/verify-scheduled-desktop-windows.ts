@@ -6,9 +6,9 @@ type Fixture = ReturnType<typeof createScheduledDesktopFixture>
 type Task = ReturnType<Fixture["arm"]>
 const script = fileURLToPath(new URL("./verify-scheduled-desktop-windows.ps1", import.meta.url))
 
-async function windowsAction(action: string, flags: string[] = []): Promise<string> {
+async function windowsAction(action: string, flags: string[] = [], timeout = 12_000): Promise<string> {
   const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-File", script,
-    "-Action", action, ...flags], { stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(12_000) })
+    "-Action", action, ...flags], { stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(timeout) })
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ])
@@ -77,7 +77,8 @@ export async function verifyWindowsDesktop(pid: number, fixture: Fixture, task: 
   }
 
   try {
-    await windowsAction("tray", ["-Product", productName])
+    const clicked = await windowsAction("tray", ["-Product", productName], 30_000)
+    console.log(`Windows desktop tray ${clicked}`)
     await until("the same native window to reopen from the Windows taskbar tray", Date.now() + 15_000, async () =>
       await windowsAction("state", window) === "visible" ? true : undefined)
     assert(fixture.assertCompleted(task, hiddenAt))

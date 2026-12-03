@@ -469,3 +469,7 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 候选 `2b6fa51f` 的两品牌 RPM 校验 SHA-256 后，在 Fedora 44 x64 容器中以 DNF 实际安装。应用以普通用户启动，四个侧车和调度服务均就绪。SIGTERM 退出回收侧车与登记，随后 DNF 卸载成功。 [双品牌 RPM 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47006468269)
 
 原生桌面复验用同一归档的 Windows EXE 和 Linux DEB，调用系统窗口关闭，读取实际定时回合，并对通知和托盘动作独立取证。GitHub 的虚拟会话未覆盖设备休眠及其他桌面外壳的兼容性。
+
+- Linux 两品牌 DEB 在 GitHub Ubuntu 的 Xvfb、Openbox 及 Xfce 通知环境通过。关闭前记录原窗口 XID，确认窗口隐藏后才到计划时刻。实际 OpenCode 回合各提交一次且完成一次，`xfce4-notifyd` 确认收到完成通知。调用应用注册的原生托盘菜单后，同一 XID 重新显示并获得焦点。退出后四个侧车及运行登记均完成清理。 [双品牌桌面作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037200775)
+- Windows 两品牌 NSIS 在 Server 2022 同会话 Explorer 下实际启动。`WM_CLOSE` 隐藏原 HWND，应用在任务完成后仍隐藏。每品牌恰有一次实际 OpenCode 提交和完成记录，Windows Action Center 各收到对应应用标识的完成通知。当前探针未在任务栏或溢出菜单中识别到品牌托盘图标，原窗口唤回待复验。 [Ultrawork 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037195540/job/144016253764) · [MyWork 作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037195540/job/144016254056)
+- 同一验收提交 `8bc142ab` 三平台 16 个 CI 作业全部通过。Ubuntu Node 在首次依赖安装超时后以同一提交单独重跑通过。 [三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47037177417)
