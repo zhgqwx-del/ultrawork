@@ -5,7 +5,7 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs"
+import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { parseBrandIdentity } from "../packages/core/brand/src/index"
@@ -52,7 +52,7 @@ type Registry = Record<keyof typeof roles, RegistryEntry> & {
   instanceId: string
 }
 
-async function packageFile(pattern: RegExp): Promise<string> {
+async function packageFile(pattern: RegExp, signal?: AbortSignal): Promise<string> {
   const matches = (manifest.artifacts as { file: string; bytes: number; sha256: string }[]).filter(({ file }) => pattern.test(file))
   assert.equal(matches.length, 1, `Expected one installer for ${pattern}`)
   const artifact = matches[0]
@@ -61,7 +61,7 @@ async function packageFile(pattern: RegExp): Promise<string> {
   assert.equal(realpathSync(file), path.join(realpathSync(artifactDir), artifact.file), "Installer path must be an actual artifact file")
   assert.equal(statSync(file).size, artifact.bytes)
   const hash = createHash("sha256")
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
+  for await (const chunk of createReadStream(file, { signal })) hash.update(chunk)
   assert.equal(hash.digest("hex"), artifact.sha256, `Installer hash for ${artifact.file}`)
   return file
 }
@@ -73,6 +73,26 @@ function run(binary: string, args: string[], capture = false): string {
   if (result.error) throw result.error
   assert.equal(result.status, 0, `${binary} ${args.join(" ")} failed (${result.status}): ${result.stderr ?? ""}`)
   return result.stdout?.trim() ?? ""
+}
+
+function runMsi(action: "install" | "uninstall", installer: string, log: string): Promise<void> {
+  const timeout = 120_000
+  const child = spawn("msiexec.exe", [action === "install" ? "/i" : "/x", installer,
+    "/qn", "/norestart", "/l*v!", log], { stdio: "ignore", windowsHide: true })
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { child.kill() } finally {
+        child.unref()
+        reject(new Error(`MSI ${action} exceeded ${timeout / 1000}s (client PID ${child.pid})`))
+      }
+    }, timeout)
+    child.once("error", (error) => { clearTimeout(timer); reject(error) })
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer)
+      if (code === 0) resolve()
+      else reject(new Error(`MSI ${action} failed (exit ${code ?? signal}, client PID ${child.pid})`))
+    })
+  })
 }
 
 async function waitFor<T>(description: string, timeout: number, inspect: () => Promise<T> | T): Promise<T> {
@@ -273,41 +293,71 @@ async function windowsInstall() {
   const nsisDir = path.join(local, identity.productName)
   const msiDir = path.join(global, identity.productName)
   assert(!existsSync(nsisDir) && !existsSync(msiDir), "Refusing to test over an existing installation")
+  const diagnostics = path.join(process.env.RUNNER_TEMP!, "uw-msi-diagnostics")
+  const trace = (message: string) => {
+    const line = `${new Date().toISOString()} ${identity.productName} MSI ${message}`
+    appendFileSync(path.join(diagnostics, "phases.log"), `${line}\n`)
+    console.log(line)
+  }
   for (const [variant, pattern] of [
     ["NSIS", /(?<!-offline)-setup\.exe$/],
     ["NSIS-offline", /-offline-setup\.exe$/],
     ["MSI", /\.msi$/],
   ] as const) {
     if (format === "msi" && variant !== "MSI") continue
-    const installer = await packageFile(pattern)
     const msi = variant === "MSI"
+    if (msi) {
+      mkdirSync(diagnostics, { recursive: true })
+      trace("verifying installer size and SHA-256")
+    }
+    const installer = await packageFile(pattern, msi ? AbortSignal.timeout(30_000) : undefined)
     // WiX may reuse the user's last NSIS directory after an NSIS uninstall.
     const executables = (msi ? [msiDir, nsisDir] : [nsisDir]).map((folder) => path.join(folder, `${mainName}.exe`))
     const uninstaller = path.join(nsisDir, "uninstall.exe")
-    const installLog = path.join(root, "msi-install.log")
+    const installLog = path.join(diagnostics, "install.log")
     console.log(`Installing ${identity.productName} using ${variant}`)
     try {
-      if (msi) run("msiexec.exe", ["/i", installer, "/qn", "/norestart", "/l*v", installLog])
+      if (msi) {
+        trace(`install command started for ${path.basename(installer)}`)
+        await runMsi("install", installer, installLog)
+        trace("install command exited successfully")
+      }
       else run(installer, ["/S"])
     } catch (error) {
-      if (existsSync(installLog)) console.error(readFileSync(installLog, "utf8").slice(-16000))
+      if (msi) trace(String(error))
       throw error
     }
+    let probeFailed = false
     try {
       const installed = executables.filter(existsSync)
       if (installed.length !== 1 && msi && existsSync(installLog)) {
         console.error(readFileSync(installLog, "utf8").split(/\r?\n/).filter((line) => line.includes("INSTALLDIR")).slice(-12).join("\n"))
       }
       assert.equal(installed.length, 1, `${variant} must install exactly one executable in ${executables.join(" or ")}`)
-      console.log(`Launching ${installed[0]}`)
+      if (msi) trace(`launching installed host ${installed[0]}`)
+      else console.log(`Launching ${installed[0]}`)
       await probeInstalledHost(installed[0]!, variant)
+      if (msi) trace("host readiness and process cleanup passed")
+    } catch (error) {
+      probeFailed = true
+      if (msi) trace(String(error))
+      throw error
     } finally {
       console.log(`Uninstalling ${identity.productName} ${variant}`)
-      if (msi) run("msiexec.exe", ["/x", installer, "/qn", "/norestart"])
-      else run(uninstaller, ["/S"])
-      await waitFor(`${variant} uninstall`, 20_000, () => {
-        assert(!executables.some(existsSync) && !existsSync(uninstaller), "Uninstall left installed executables")
-      })
+      try {
+        if (msi) {
+          trace("uninstall command started")
+          await runMsi("uninstall", installer, path.join(diagnostics, "uninstall.log"))
+        } else run(uninstaller, ["/S"])
+        await waitFor(`${variant} uninstall`, 20_000, () => {
+          assert(!executables.some(existsSync) && !existsSync(uninstaller), "Uninstall left installed executables")
+        })
+        if (msi) trace("uninstall passed and installed executables were removed")
+      } catch (error) {
+        if (msi) trace(String(error))
+        if (!probeFailed) throw error
+        console.error(error)
+      }
     }
   }
 }

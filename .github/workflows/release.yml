@@ -31,6 +31,11 @@ on:
         type: choice
         options: [all, msi]
         default: all
+      windows_verification_runner:
+        description: Windows runner image for a verification-only run
+        type: choice
+        options: [windows-latest, windows-2022]
+        default: windows-latest
       artifact_sha:
         description: Exact commit that produced the selected installers
         type: string
@@ -292,7 +297,7 @@ jobs:
   recheck-installer:
     name: recheck ${{ inputs.installer_platform }} installer (${{ matrix.brand }})
     if: github.event_name == 'workflow_dispatch' && inputs.installer_artifact_run != ''
-    runs-on: ${{ inputs.installer_platform == 'windows' && 'windows-latest' || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.installer_platform == 'windows' && (inputs.windows_verification_runner || 'windows-latest') || 'ubuntu-22.04' }}
     timeout-minutes: 15
     permissions:
       actions: read
@@ -340,9 +345,20 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Install candidate and verify Windows startup
         if: runner.os == 'Windows'
+        timeout-minutes: 9
         env:
           ULTRAWORK_VERIFY_WINDOWS_FORMAT: ${{ inputs.windows_installer_format }}
-        run: bun run --bun scripts/verify-release-install.ts "$env:RUNNER_TEMP/install-artifact"
+        run: |
+          $session = (Get-Process -Id $PID).SessionId
+          $shell = @(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session).Count
+          Write-Host "Runner session $session, Explorer processes in the same session $shell"
+          bun run --bun scripts/verify-release-install.ts "$env:RUNNER_TEMP/install-artifact"
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Windows'
+        with:
+          name: windows-installer-diagnostics-${{ matrix.brand }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uw-msi-diagnostics
+          if-no-files-found: ignore
       - name: Install candidate and verify Linux startup
         if: runner.os == 'Linux'
         run: |
