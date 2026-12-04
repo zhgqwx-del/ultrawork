@@ -67,6 +67,7 @@ test("/scheduling previews a real schedule and tests a draft without enabling au
   const create = await screen.findByRole("button", { name: "schedule.create" })
   await waitFor(() => expect(create).toBeEnabled())
   fireEvent.click(create)
+  fireEvent.click(screen.getByRole("button", { name: "schedule.quickFill.manual" }))
   expect(screen.getByRole("button", { name: "schedule.test" })).toBeDisabled()
   fireEvent.change(screen.getByLabelText("schedule.name"), { target: { value: "Daily summary" } })
   fireEvent.change(screen.getByLabelText("schedule.prompt"), { target: { value: "Summarize recent reports" } })
@@ -370,7 +371,31 @@ test("/scheduling reports a starting scheduler and enables creation after it bec
   expect(screen.getByText("schedule.emptyJobs")).toBeInTheDocument()
 })
 
-test("/scheduling turns a sentence into an editable task and requires a separate save", async () => {
+test("AC-SCHED-030: the Home success link opens the exact task even when it is off the first page", async () => {
+  const job: ScheduledJob = { ...saved, enabled: true, nextDue: Date.UTC(2040, 0, 2), definition: {
+    title: "Recently created report", prompt: "Summarize the project", workspace: "/workspace", agentId: "opencode:default",
+    mode: { kind: "single" }, schedule: { kind: "daily", time: "08:00", timeZone: "Asia/Shanghai" },
+  } }
+  invoke.mockImplementation(async (command, { operation } = {}) => {
+    if (command !== "scheduling_request") return undefined
+    if (operation === "status") return { state: "ready" }
+    if (operation === "list") return { jobs: [], autoPaused: false }
+    if (operation === "history") return { runs: [] }
+    if (operation === "job") return job
+    if (operation === "deliveryTargets") return { targets: [] }
+    if (operation === "preview") return { nextDue: job.nextDue }
+    throw new Error(`Unexpected operation ${operation}`)
+  })
+  await router.navigate(`/scheduling?taskId=${job.id}`)
+  render(<RouterProvider router={router} />)
+
+  expect(await screen.findByRole("heading", { name: "schedule.edit" })).toBeVisible()
+  expect(screen.getByLabelText("schedule.name")).toHaveValue(job.definition.title)
+  expect(invoke).toHaveBeenCalledWith("scheduling_request", { operation: "job", payload: { jobId: job.id } })
+  expect(invoke).not.toHaveBeenCalledWith("scheduling_request", expect.objectContaining({ operation: "save" }))
+})
+
+test("AC-SCHED-027: /scheduling starts with a sentence and requires a separate save", async () => {
   invoke.mockImplementation(async (command, { operation } = {}) => {
     if (command === "check_directory_exists") return true
     if (command !== "scheduling_request") return undefined
@@ -388,21 +413,22 @@ test("/scheduling turns a sentence into an editable task and requires a separate
   await waitFor(() => expect(create).toBeEnabled())
   fireEvent.click(create)
   const sentence = screen.getByLabelText("schedule.quickFill.label")
-  fireEvent.change(screen.getByLabelText("schedule.timeZone"), { target: { value: "UTC" } })
+  expect(sentence).toHaveFocus()
   fireEvent.change(sentence, { target: { value: "等我想起来再提醒我喝水" } })
-  fireEvent.click(screen.getByRole("button", { name: "schedule.quickFill.apply" }))
-  expect(screen.getByRole("alert")).toHaveTextContent("schedule.quickFill.invalid")
-  expect(screen.getByLabelText("schedule.prompt")).toHaveValue("")
+  expect(screen.getByRole("alert")).toBeVisible()
 
+  fireEvent.compositionStart(sentence)
   fireEvent.change(sentence, { target: { value: "每天早上8点提醒我喝水" } })
   fireEvent.keyDown(sentence, { key: "Enter", isComposing: true })
-  expect(screen.getByLabelText("schedule.prompt")).toHaveValue("")
-  fireEvent.keyDown(sentence, { key: "Enter" })
+  expect(screen.getByRole("button", { name: "schedule.enable" })).toBeDisabled()
+  fireEvent.compositionEnd(sentence)
   expect(screen.getByLabelText("schedule.name")).toHaveValue("提醒我喝水")
   expect(screen.getByLabelText("schedule.prompt")).toHaveValue("提醒我喝水")
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+  fireEvent.click(screen.getByText("schedule.quickFill.details"))
   expect(screen.getByLabelText("schedule.time")).toHaveValue("08:00")
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("scheduling_request", {
-    operation: "preview", payload: { schedule: { kind: "daily", time: "08:00", timeZone: "UTC" } },
+    operation: "preview", payload: { schedule: { kind: "daily", time: "08:00", timeZone } },
   }))
   expect(invoke).not.toHaveBeenCalledWith("scheduling_request", expect.objectContaining({ operation: "save" }))
   expect(invoke).not.toHaveBeenCalledWith("scheduling_request", expect.objectContaining({ operation: "run" }))
@@ -412,7 +438,7 @@ test("/scheduling turns a sentence into an editable task and requires a separate
   expect(invoke).toHaveBeenCalledWith("scheduling_request", {
     operation: "save", payload: { enabled: false, definition: {
       title: "提醒我喝水", prompt: "提醒我喝一杯水", workspace: "/workspace",
-      agentId: "opencode:default", mode: { kind: "single" }, schedule: { kind: "daily", time: "08:00", timeZone: "UTC" },
+      agentId: "opencode:default", mode: { kind: "single" }, schedule: { kind: "daily", time: "08:00", timeZone },
     } },
   })
 })

@@ -17,6 +17,11 @@ import {
 } from "@/lib/draft-context"
 import { useScreenshot } from "@/lib/use-screenshot"
 import { useChatSchedule } from "@/lib/use-chat-schedule"
+import { analyzeHomeSchedule } from "@/lib/chat-schedule-intent"
+import { useConfig } from "@/lib/config-context"
+import { isAutoApiBaseUrl } from "@/lib/config"
+import { isNativeDesktop } from "@/lib/desktop-runtime"
+import { useScheduleCreation } from "@/lib/use-schedule-creation"
 import { useAgents } from "@/lib/agent-context"
 import { useApi } from "@/lib/use-api"
 import { useWorkspace } from "@/lib/workspace-context"
@@ -27,6 +32,7 @@ import { ensureOrchestratorMcp } from "@/lib/orchestrator-mcp"
 import { createTeamSession } from "@/lib/orchestration-client"
 import { OPENCODE_DEFAULT_AGENT_ID, isACPAgentId } from "@agent/connector"
 import { ChatInput, CopyButton, ModelSelector, AgentSelector, TeamMemberSelect } from "@/components/chat"
+import { HomeSchedule } from "@/components/scheduling/home-schedule"
 import { shortenPath } from "@/lib/path-utils"
 import { TopBar } from "@/components/layout/top-bar"
 import { useI18n } from "@/lib/i18n-context"
@@ -59,7 +65,7 @@ export function HomePage() {
   // state: this page is a child of <Outlet>, so any navigation unmounts it and local
   // state would be gone on return (discussions/060).
   const draft = useDraftBucket(HOME_DRAFT_KEY)
-  const { patchDraft, clearDraft } = useDraftDispatch()
+  const { patchDraft, clearDraft, clearDraftTextIfMatching } = useDraftDispatch()
   const navigate = useNavigate()
   const location = useLocation()
   const api = useApi()
@@ -69,6 +75,7 @@ export function HomePage() {
   const { agents, acpAvailable, bindSessionAgent } = useAgents()
   const connector = useConnector()
   const { t } = useI18n()
+  const { config } = useConfig()
   const { currentModel, getCurrentModel, setModel, maybeOfferFreeTrial } = useModel()
 
   // --- Draft-backed composer state ---------------------------------------------------
@@ -151,14 +158,25 @@ export function HomePage() {
   }, [mode, attach, t])
 
   const isACP = isACPAgentId(agentId)
+  const [scheduleTimeZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")
+  const scheduleIntent = useMemo(() => analyzeHomeSchedule(input, scheduleTimeZone), [input, scheduleTimeZone])
+  const explicitSchedule = scheduleIntent.kind === "explicit" ? scheduleIntent : undefined
+  const scheduleMode = useMemo(() => mode === "team"
+    ? { kind: "team" as const, memberIds: [...memberIds] }
+    : { kind: "single" as const }, [mode, memberIds])
+  const scheduleModel = isACP ? undefined : currentModel || undefined
+  const scheduleSaved = useCallback((sourceText: string) => clearDraftTextIfMatching(HOME_DRAFT_KEY, sourceText), [clearDraftTextIfMatching])
+  const scheduleCreation = useScheduleCreation(scheduleSaved, config.apiBaseUrl)
+  const schedulePending = ["submitting", "checking", "unknown"].includes(scheduleCreation.state.kind)
   const chatSchedule = useChatSchedule({
     text: input,
     workspace: workspacePath,
     agentId,
-    mode: mode === "team" ? { kind: "team", memberIds: [...memberIds] } : { kind: "single" },
-    model: isACP ? undefined : currentModel || undefined,
+    mode: scheduleMode,
+    model: scheduleModel,
     sourceKey: HOME_DRAFT_KEY,
-    available: Boolean(workspacePath) && !sending && !attach.blocker && !attach.checking && attach.items.length === 0,
+    available: scheduleIntent.kind === "suggestion" && !schedulePending && Boolean(workspacePath) && !sending &&
+      !attach.blocker && !attach.checking && attach.items.length === 0,
   })
 
   // Read the live draft text without making it an effect dependency (the hand-off effect
@@ -333,13 +351,15 @@ export function HomePage() {
   }
 
   const handleSend = async () => {
+    // Explicit requests are handled by the dedicated scheduling button, even
+    // while the plan or its execution settings still need attention.
+    if (explicitSchedule) return
     const text = input.trim()
     // An attachment with no text is a complete turn — don't require typing.
     if ((!text && attach.items.length === 0) || sending) return
     // `checking` matters as much as `blocker`: the gate awaits a 4 MB GET /provider, and
     // paste-then-Enter would otherwise outrun a check that simply hadn't finished.
     if (attach.blocker || attach.checking) return
-    if (chatSchedule.openOnSend()) return
     // Pre-dispatch consent gate (ADR-057): offer the free-trial card instead of dispatching when
     // the only usable models are free Zen models and the user hasn't opted in. On consent it
     // re-invokes handleSend, which then falls through to the real dispatch. Skipped for ACP agents
@@ -405,6 +425,7 @@ export function HomePage() {
               disabled={sending}
               loading={sending}
               variant="home"
+              hideSendButton={!!explicitSchedule}
               className="w-full"
               ctaLabel={t("home.startNow")}
               // The command list is OpenCode's; an ACP leader never sees it.
@@ -438,6 +459,11 @@ export function HomePage() {
                 </div>
               }
             />
+
+            {(isNativeDesktop() || explicitSchedule) && <HomeSchedule request={explicitSchedule} sourceText={input} workspace={workspacePath}
+              agentId={agentId} agents={agents} mode={scheduleMode} model={scheduleModel}
+              hasFiles={attach.items.length > 0} busy={sending || attach.checking || !!attach.blocker}
+              managed={isAutoApiBaseUrl(config.apiBaseUrl)} creation={scheduleCreation} />}
 
             {/* Workspace indicator (hidden until a workspace is confirmed):
                 clicking the path copies the FULL path (display is shortened);

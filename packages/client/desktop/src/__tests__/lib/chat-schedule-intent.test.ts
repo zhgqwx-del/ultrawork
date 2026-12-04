@@ -1,10 +1,46 @@
 import { describe, expect, it } from "vitest"
-import { parseChatScheduleIntent } from "@/lib/chat-schedule-intent"
+import { analyzeHomeSchedule, parseChatScheduleIntent, parseScheduleDraft } from "@/lib/chat-schedule-intent"
 
 const timeZone = "Asia/Shanghai"
 const now = Date.parse("2026-12-01T16:30:00Z")
 
+describe("AC-SCHED-029 Home scheduling intent", () => {
+  it.each([
+    ["创建定时任务：明天9点发送日报", "explicit"],
+    ["请帮我创建一个定时任务：每天发送日报", "explicit"],
+    ["创建定时任务：每天9点发送日报。时区用北京时间。", "explicit"],
+    ["每天9点发送日报", "suggestion"],
+    ["每天早上8点提醒我喝水", "explicit"],
+    ["创建定时任务：每天9点发送日报，可以吗？", "chat"],
+    ["每天8点提醒我喝水。只做个示例，别真的创建。", "chat"],
+    ["创建定时任务：每天9点发送日报。只是示例。", "chat"],
+    ["创建定时任务：每天9点发送日报。先别创建。", "chat"],
+    ["Create a scheduled task: every day at 9 AM, send the report. This is only an example.", "chat"],
+    ["“创建定时任务：每天9点发送日报”", "chat"],
+    ["别创建定时任务：每天9点发送日报", "chat"],
+  ])("classifies %s as %s", (input, kind) => {
+    expect(analyzeHomeSchedule(input, timeZone, now)).toMatchObject({ kind })
+  })
+
+  it("retains the scheduling intent when the time cannot be resolved", () => {
+    expect(analyzeHomeSchedule("创建定时任务：每天发送日报", timeZone, now)).toMatchObject({
+      kind: "explicit", draft: { ok: false, reason: "time" },
+    })
+  })
+})
+
 describe("parseChatScheduleIntent", () => {
+  it.each([
+    ["每个工作日9点点，使用现有技能制作日报并发送到测试群", "使用现有技能制作日报并发送到测试群"],
+    ["每个工作日9点，使用现有技能制作日报并发送到测试群", "使用现有技能制作日报并发送到测试群"],
+    ["每个工作日9点点名签到", "点名签到"],
+    ["每个工作日9点，点名签到", "点名签到"],
+  ])("AC-SCHED-026: opens the draft for an explicit request containing %s", (input, prompt) => {
+    expect(parseChatScheduleIntent(`创建定时任务：${input}`, timeZone, now)).toEqual({
+      prompt, schedule: { kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00", timeZone }, openOnSend: true,
+    })
+  })
+
   it.each([
     ["每天早上8点提醒我喝水", "提醒我喝水"],
     ["请每天早上8点提醒我喝水", "提醒我喝水"],
@@ -86,5 +122,35 @@ describe("parseChatScheduleIntent", () => {
     "How do I create a scheduled task every day at 8 AM?",
   ])("keeps ordinary or ambiguous input in chat for %s", (text) => {
     expect(parseChatScheduleIntent(text, timeZone, now)).toBeNull()
+  })
+})
+
+describe("parseScheduleDraft", () => {
+  it.each([
+    ["创建定时任务：每个工作日9点点，使用现有技能制作日报并发送到测试群", "使用现有技能制作日报并发送到测试群", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点，使用现有技能制作日报并发送到测试群", "使用现有技能制作日报并发送到测试群", "09:00", [1, 2, 3, 4, 5]],
+    ["提醒我喝水，每周五早上8点", "提醒我喝水", "08:00", [5]],
+    ["创建定时任务：提醒我喝水，每周五早上8点", "提醒我喝水", "08:00", [5]],
+    ["每个工作日9点，统计法定节假日的访客人数", "统计法定节假日的访客人数", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点生成包含北京时间的日报", "生成包含北京时间的日报", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点，检查试跑结果", "检查试跑结果", "09:00", [1, 2, 3, 4, 5]],
+  ])("AC-SCHED-027: previews the full instruction and schedule for %s", (input, prompt, time, days) => {
+    expect(parseScheduleDraft(input, timeZone, now)).toEqual({
+      ok: true, prompt, schedule: { kind: "weekly", days, time, timeZone },
+    })
+  })
+
+  it.each([
+    ["每天整理日报", "time"],
+    ["提醒我每天喝水", "time"],
+    ["每天9点", "instruction"],
+    ["每天9点和17点整理日报", "multipleTimes"],
+    ["每天9点提醒我开会，下午5点提醒我写纪要", "multipleTimes"],
+    ["每天9点发送日报，17点半", "multipleTimes"],
+    ["创建定时任务：每天9点发送日报。时区用北京时间。", "timeZone"],
+    ["创建定时任务：每天9点发送日报。现在先试跑一次。", "trial"],
+    ["创建定时任务：每个工作日9点发送日报，法定节假日除外。", "holiday"],
+  ])("AC-SCHED-027: identifies what must be resolved for %s", (input, reason) => {
+    expect(parseScheduleDraft(input, timeZone, now)).toEqual({ ok: false, reason })
   })
 })

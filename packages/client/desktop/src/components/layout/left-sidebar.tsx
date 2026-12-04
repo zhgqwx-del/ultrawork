@@ -402,7 +402,7 @@ export function LeftSidebar() {
               <button
                 type="button"
                 onClick={handleNewChat}
-                className={cn(NAV_ROW_CLASS, "bg-[var(--sidebar-accent-hover)] text-[var(--sidebar-fg)] hover:bg-[var(--sidebar-accent)]")}
+                className={cn(NAV_ROW_CLASS, "text-[var(--sidebar-fg)] hover:bg-[var(--sidebar-accent)]")}
               >
                 <Plus className="size-4 shrink-0 text-[var(--color-brand)]" />
                 <span className="truncate">{t("sidebar.newTask")}</span>

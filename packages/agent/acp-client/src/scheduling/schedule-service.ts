@@ -16,11 +16,12 @@ import { observeOpenCodeRun, type EngineTiming, type RunObservation } from "./ob
 import { managedEngineExited, managedEngineGeneration } from "./managed-engine"
 import { prepareOpenCodeTurn } from "./prepare-opencode-turn"
 import { createScheduledDelivery, type ScheduledDelivery } from "./schedule-delivery"
-import { ScheduleStore, ScheduleStoreError, type JobVersion, type RunStopReason, type ScheduledRun, type TaskDefinition } from "./schedule-store"
+import { ScheduleStore, ScheduleStoreError, type JobVersion, type RunStopReason, type ScheduleCreationReceipt, type ScheduledRun, type TaskDefinition } from "./schedule-store"
 import { startDueRun, TaskBackendUnboundError, type PreparedTurn } from "./start-due-run"
 
 type ScheduleMode = "opencode" | "external" | "team"
-type SchedulerStatus = { state: "ready" | "unavailable"; reason?: string; supportedModes?: ScheduleMode[] }
+type SchedulerStatus = { state: "ready" | "unavailable"; reason?: string; supportedModes?: ScheduleMode[]; supportsCreationId?: true }
+type SubmittedDefinition = Omit<TaskDefinition, "backendIdentity"> & { backendIdentity?: unknown }
 type ChatBackends = ReturnType<typeof createScheduledChatBackends>
 
 function taskMode(definition: Pick<TaskDefinition, "mode" | "agentId">): ScheduleMode {
@@ -103,7 +104,7 @@ export class ScheduleService {
     const reason = this.closing ? "scheduler_unavailable"
       : this.storageIssue ? "storage_unavailable"
       : this.dependencies.availabilityIssue()
-    const status: SchedulerStatus = reason ? { state: "unavailable", reason } : { state: "ready" }
+    const status: SchedulerStatus = reason ? { state: "unavailable", reason } : { state: "ready", supportsCreationId: true }
     if (this.dependencies.supportedModes) status.supportedModes = this.dependencies.supportedModes
     return status
   }
@@ -114,18 +115,22 @@ export class ScheduleService {
     return (this.dependencies.supportedModes ?? ["opencode"]).includes(taskMode(definition))
   }
 
-  save(
-    input: Omit<TaskDefinition, "backendIdentity"> & { backendIdentity?: unknown },
-    enabled: boolean,
-    previous?: JobVersion,
-  ): JobVersion {
+  save(input: SubmittedDefinition, enabled: boolean, previous?: JobVersion): JobVersion {
+    return this.store.save(this.bindDefinition(input), enabled, this.now(), previous)
+  }
+
+  create(id: string, input: SubmittedDefinition): ScheduleCreationReceipt {
+    return this.store.create(id, this.now(), () => this.bindDefinition(input))
+  }
+
+  private bindDefinition(input: SubmittedDefinition): TaskDefinition {
     const { backendIdentity: _untrustedBinding, ...definition } = input
     const backendIdentity = this.dependencies.routing?.current().identity
     if (backendIdentity?.kind === "custom" && definition.mode.kind === "team" &&
         (definition.agentId === OPENCODE_DEFAULT_AGENT_ID || definition.mode.memberIds.includes(OPENCODE_DEFAULT_AGENT_ID))) {
       throw new ScheduleStoreError("team_unavailable", "Scheduled OpenCode Team turns require the managed service")
     }
-    return this.store.save({ ...definition, ...(backendIdentity && { backendIdentity }) }, enabled, this.now(), previous)
+    return { ...definition, ...(backendIdentity && { backendIdentity }) }
   }
 
   requestStop(id: string): void {

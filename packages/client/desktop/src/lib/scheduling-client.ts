@@ -12,7 +12,7 @@ export type Schedule = { time: string; timeZone: string } & (
 )
 
 export type ScheduledMode = "opencode" | "external" | "team"
-export type ScheduleStatus = { state: "starting" | "ready" | "unavailable"; reason?: string; supportedModes?: ScheduledMode[] }
+export type ScheduleStatus = { state: "starting" | "ready" | "unavailable"; reason?: string; supportedModes?: ScheduledMode[]; supportsCreationId?: boolean }
 export type BackendIdentity = { kind: "managed"; brandId: string } |
   { kind: "custom"; brandId: string; baseUrl: string; username: string }
 
@@ -34,6 +34,14 @@ export function scheduleTitle(prompt: string): string {
 }
 
 export type JobVersion = { id: string; version: number }
+export type ScheduleCreationReceipt = (JobVersion & {
+  state: "saved"
+  title: string
+  timeZone: string
+  enabled: boolean
+  nextDue: number | null
+  autoPaused: boolean
+}) | { state: "missing" | "deleted"; id: string }
 export type ScheduledJob = JobVersion & {
   definition: TaskDefinition
   enabled: boolean
@@ -81,12 +89,28 @@ function request<T>(operation: Operation, payload?: object): Promise<T> {
   return invoke<T>("scheduling_request", payload === undefined ? { operation } : { operation, payload })
 }
 
+async function creationReceipt(operation: "job" | "save", id: string, payload: object): Promise<ScheduleCreationReceipt> {
+  const raw = await request<unknown>(operation, payload)
+  if (raw && typeof raw === "object" && "id" in raw && raw.id === id && "state" in raw) {
+    if (raw.state === "deleted" || (operation === "job" && raw.state === "missing")) return { state: raw.state, id }
+    if (raw.state === "saved" && "version" in raw && typeof raw.version === "number" && raw.version > 0 &&
+        "title" in raw && typeof raw.title === "string" && "timeZone" in raw && typeof raw.timeZone === "string" &&
+        "enabled" in raw && typeof raw.enabled === "boolean" && "autoPaused" in raw && typeof raw.autoPaused === "boolean" &&
+        "nextDue" in raw && (raw.nextDue === null || (typeof raw.nextDue === "number" && Number.isFinite(raw.nextDue)))) {
+      return { state: "saved", id, version: raw.version, title: raw.title, timeZone: raw.timeZone,
+        enabled: raw.enabled, autoPaused: raw.autoPaused, nextDue: raw.nextDue }
+    }
+  }
+  throw new Error("Invalid schedule creation receipt")
+}
+
 export const schedulingClient = {
   status: () => request<ScheduleStatus>("status"),
   list: (after?: number) => request<{ jobs: ScheduledJobSummary[]; nextCursor?: number; autoPaused: boolean; recoveryRun?: ScheduleRecoveryRun }>(
     "list", after === undefined ? undefined : { after },
   ),
   job: (jobId: string) => request<ScheduledJob>("job", { jobId }),
+  creation: (jobId: string) => creationReceipt("job", jobId, { jobId, creation: true }),
   history: (jobId?: string) => request<{ runs: ScheduledRun[]; pendingRuns?: ScheduledRun[]; jobTitle?: string }>(
     "history", jobId ? { jobId } : undefined,
   ),
@@ -95,6 +119,8 @@ export const schedulingClient = {
   preview: (schedule: Schedule) => request<{ nextDue: number | null }>("preview", { schedule }),
   save: (definition: TaskDefinition, enabled: boolean, previous?: JobVersion) =>
     request<JobVersion>("save", { definition, enabled, ...(previous && { previous }) }),
+  create: (definition: TaskDefinition, creationId: string) =>
+    creationReceipt("save", creationId, { definition, enabled: true, creationId }),
   enable: (job: JobVersion, enabled: boolean) => request<JobVersion>("enable", { id: job.id, version: job.version, enabled }),
   run: (jobId: string, requestKey: string, deliver = false) =>
     request<{ run: ScheduledRun }>("run", { jobId, requestKey, ...(deliver && { deliver }) }),

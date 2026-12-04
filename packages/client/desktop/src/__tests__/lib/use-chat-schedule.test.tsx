@@ -50,6 +50,25 @@ test("a time-prefixed instruction opens the draft only through its suggestion", 
   expect(router.state.location.pathname).toBe("/scheduling")
 })
 
+test.each(["Send", "Set as scheduled task"])("AC-SCHED-026: %s preserves the original request and its corrected draft", (button) => {
+  const body = "使用现有技能制作日报并发送到测试群"
+  const text = `创建定时任务：每个工作日9点点，${body}`
+  const { router, send } = openComposer(text)
+
+  fireEvent.click(screen.getByRole("button", { name: button }))
+
+  expect(send).not.toHaveBeenCalled()
+  expect(router.state.location.pathname).toBe("/scheduling")
+  expect(router.state.location.state).toMatchObject({ chatScheduleDraft: {
+    sourceKey: "session:report", sourceText: text,
+    definition: {
+      title: body, prompt: body, workspace: "/reports",
+      agentId: "opencode:default", mode: { kind: "team", memberIds: ["acp:tester"] }, model: "provider/report-model",
+      schedule: { kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00", timeZone: expect.any(String) },
+    },
+  } })
+})
+
 test("an unavailable composer does not redirect scheduling text", () => {
   const { router, send } = openComposer("每天早上8点提醒我喝水", false)
   expect(screen.queryByRole("button", { name: "Set as scheduled task" })).not.toBeInTheDocument()

@@ -257,14 +257,19 @@ async function probeInstalledHost(executable: string, variant: string) {
       }
       const status = await get(registry.acp, "/scheduling/status")
       assert(status.ok, `Scheduling status returned HTTP ${status.status}`)
-      assert.deepEqual(await status.json(), { state: "ready", supportedModes: ["opencode", "external", "team"] })
+      assert.deepEqual(await status.json(), {
+        state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true,
+      })
       const forbidden = await get(registry.acp, "/scheduling/jobs")
       await forbidden.body?.cancel()
       assert.equal(forbidden.status, 403, "Shared Basic auth cannot read scheduled tasks")
     })
     console.log(`PASS ${variant}: installed ${identity.productName} launched all four sidecars and the scheduler`)
     if (fixture && task && desktop) await desktop.verify(pid, fixture, task, identity.productName)
-    if (fixture && task && windows) await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier)
+    if (fixture && task && windows) {
+      const databasePath = path.join(env.XDG_DATA_HOME!, identity.namespace, "scheduling", "schedules.sqlite")
+      await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier, databasePath)
+    }
     if (windows) run("taskkill.exe", ["/PID", String(pid), "/T", "/F"])
     else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
     await waitFor(`${variant} host and sidecar cleanup`, 15_000, () => {
@@ -321,7 +326,7 @@ async function linuxInstall() {
 
 async function windowsInstall() {
   const format = process.env.ULTRAWORK_VERIFY_WINDOWS_FORMAT || "all"
-  assert(format === "all" || format === "msi" || format === "nsis", "Expected all, msi or nsis for Windows installer verification")
+  assert(["all", "msi", "nsis", "nsis-offline"].includes(format), "Unknown Windows installer verification format")
   const local = process.env.LOCALAPPDATA
   const global = process.env.ProgramW6432 ?? process.env.ProgramFiles
   assert(local && global, "Windows installer destinations are required")
@@ -339,8 +344,7 @@ async function windowsInstall() {
     ["NSIS-offline", /-offline-setup\.exe$/],
     ["MSI", /\.msi$/],
   ] as const) {
-    if (format === "msi" && variant !== "MSI") continue
-    if (format === "nsis" && variant !== "NSIS") continue
+    if (format !== "all" && format !== variant.toLowerCase()) continue
     const msi = variant === "MSI"
     if (msi) {
       mkdirSync(diagnostics, { recursive: true })

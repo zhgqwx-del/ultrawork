@@ -34,7 +34,7 @@ on:
       windows_installer_format:
         description: Windows installer format for a verification-only run
         type: choice
-        options: [all, msi]
+        options: [all, msi, nsis-offline]
         default: all
       windows_verification_runner:
         description: Windows runner image for a verification-only run
@@ -360,6 +360,7 @@ jobs:
         env:
           ULTRAWORK_VERIFY_WINDOWS_FORMAT: ${{ inputs.installer_check == 'desktop' && 'nsis' || inputs.windows_installer_format }}
           ULTRAWORK_VERIFY_SCHEDULED_DESKTOP: ${{ inputs.installer_check == 'desktop' && '1' || '' }}
+          ULTRAWORK_VERIFY_SCHEDULED_HOME: ${{ inputs.installer_check == 'desktop' && '1' || '' }}
         run: |
           $session = (Get-Process -Id $PID).SessionId
           $shell = @(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session).Count
@@ -375,11 +376,12 @@ jobs:
         if: runner.os == 'Linux' && inputs.installer_check != 'rpm' && inputs.installer_check != 'rpm-desktop'
         env:
           ULTRAWORK_VERIFY_SCHEDULED_DESKTOP: ${{ inputs.installer_check == 'desktop' && '1' || '' }}
+          ULTRAWORK_VERIFY_SCHEDULED_HOME: ${{ inputs.installer_check == 'desktop' && '1' || '' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth dbus-x11
           if [[ "$ULTRAWORK_VERIFY_SCHEDULED_DESKTOP" == 1 ]]; then
-            sudo apt-get install -y openbox wmctrl x11-utils python3-dbus python3-gi xfce4-notifyd libayatana-appindicator3-1
+            sudo apt-get install -y openbox wmctrl x11-utils xdotool python3-dbus python3-gi xfce4-notifyd libayatana-appindicator3-1 at-spi2-core gir1.2-atspi-2.0
           fi
           xvfb-run -a dbus-run-session -- bun run --bun scripts/verify-release-install.ts "$RUNNER_TEMP/install-artifact"
       - name: Install RPM and verify Fedora runtime

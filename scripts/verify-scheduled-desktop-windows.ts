@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
+import { Database } from "bun:sqlite"
 import type { createScheduledDesktopFixture } from "./verify-scheduled-desktop-fixture"
 
 type Fixture = ReturnType<typeof createScheduledDesktopFixture>
@@ -29,7 +31,36 @@ export async function assertWindowsInteractiveDesktop() {
   console.log(`Windows desktop preflight ${await windowsAction("desktop")}`)
 }
 
-export async function verifyWindowsDesktop(pid: number, fixture: Fixture, task: Task, productName: string, identifier: string) {
+async function verifyHomeCreation(window: string[], databasePath: string) {
+  const instructions = `verify the local desktop fixture ${randomUUID()}`
+  const prompt = `Create a scheduled task: tomorrow at 09:00, ${instructions}`
+  using ledger = new Database(databasePath, { readonly: true })
+  const jobs = ledger.query<{ id: string; version: number; enabled: number; deleted: number; next_due: number | null }, [string]>(`
+    SELECT id, version, enabled, deleted, next_due FROM jobs WHERE json_extract(definition, '$.prompt') = ?
+  `)
+  const counts = ledger.query<{ jobs: number; runs: number }, []>(`
+    SELECT (SELECT COUNT(*) FROM jobs) AS jobs, (SELECT COUNT(*) FROM runs) AS runs
+  `)
+
+  assert.deepEqual(jobs.all(instructions), [])
+  const before = counts.get()!
+  await windowsAction("home-enter", [...window, "-Prompt", prompt], 35_000)
+  assert.deepEqual(counts.get(), before, "Entering the Home prompt and pressing Enter must leave the ledger untouched")
+  await windowsAction("home-confirm", window, 15_000)
+  const job = await until("the Home creation to commit in the installed app's ledger", Date.now() + 12_000, () => {
+    const matches = jobs.all(instructions)
+    assert(matches.length <= 1, "The installed Home created duplicate tasks")
+    return Promise.resolve(matches[0])
+  })
+  assert.match(job.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  assert.deepEqual({ version: job.version, enabled: job.enabled, deleted: job.deleted }, { version: 1, enabled: 1, deleted: 0 })
+  assert(job.next_due !== null && job.next_due > Date.now(), "The created task must be scheduled in the future")
+  await Bun.sleep(1000)
+  assert.deepEqual(counts.get(), { jobs: before.jobs + 1, runs: before.runs }, "Creation must add one task without starting a run")
+  console.log("PASS Windows desktop: Enter kept Home's preview read-only and Create and enable registered exactly one future task")
+}
+
+export async function verifyWindowsDesktop(pid: number, fixture: Fixture, task: Task, productName: string, identifier: string, databasePath?: string) {
   const app = ["-AppPid", String(pid)]
   const handle = await until("the visible installed app window", Date.now() + 35_000, async () => {
     const result = await windowsAction("window", app)
@@ -88,4 +119,8 @@ export async function verifyWindowsDesktop(pid: number, fixture: Fixture, task: 
     console.error(error)
   }
   if (failures.length) throw new AggregateError(failures, `${productName} Windows desktop verification failed`)
+  if (process.env.ULTRAWORK_VERIFY_SCHEDULED_HOME === "1") {
+    assert(databasePath, "Windows Home verification requires the isolated scheduling database path")
+    await verifyHomeCreation(window, databasePath)
+  }
 }

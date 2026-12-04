@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { CalendarClock, ExternalLink, MoreHorizontal, Plus, RefreshCw } from "lucide-react"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
-import { invoke } from "@tauri-apps/api/core"
 import { ApiError, createApiClient } from "@agent/api-client"
 import { ACP_BACKEND_KIND, ACPBackend, makeAgentId, OPENCODE_DEFAULT_AGENT_ID } from "@agent/connector"
 import { useSidebar } from "@/components/layout/sidebar-context"
@@ -20,6 +19,7 @@ import { formatDateTime, toIsoTimestamp } from "@/lib/format-time"
 import { useI18n } from "@/lib/i18n-context"
 import { useVisibleScheduledHistory } from "@/lib/notifications/scheduled-notifications"
 import { isAbsolutePath, shortenPath } from "@/lib/path-utils"
+import { validateScheduleWorkspace } from "@/lib/schedule-validation"
 import { isCurrentScheduleBackend, pendingConversationIds, scheduledMode, scheduledReplyDeadline, schedulingClient, type DeliveryTarget, type ScheduledJob, type ScheduledJobSummary, type ScheduledMode, type ScheduledRun, type ScheduledRunStatus, type ScheduleRecoveryRun, type ScheduleStatus, type TaskDefinition } from "@/lib/scheduling-client"
 import { useConnector } from "@/lib/sse-context"
 import type { ChatScheduleHandoff } from "@/lib/use-chat-schedule"
@@ -75,6 +75,8 @@ export function ScheduledTasksPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawJobFilter = searchParams.get("jobId") ?? ""
   const jobFilter = /^[a-f0-9-]{36}$/i.test(rawJobFilter) ? rawJobFilter : undefined
+  const rawTaskLink = searchParams.get("taskId") ?? ""
+  const taskLink = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(rawTaskLink) ? rawTaskLink : undefined
   const view = jobFilter || searchParams.get("view") === "history" ? "history" : "tasks"
   const [status, setStatus] = useState<ScheduleStatus>()
   const [jobCursors, setJobCursors] = useState<number[]>([])
@@ -96,6 +98,7 @@ export function ScheduledTasksPage() {
   const [readFailed, setReadFailed] = useState(false)
   const [notice, setNotice] = useState<string>()
   const [error, setError] = useState<string>()
+  const [taskLinkFailed, setTaskLinkFailed] = useState(false)
   const mounted = useRef(false)
   const requestVersion = useRef(0)
   const mutation = useRef(false)
@@ -125,6 +128,28 @@ export function ScheduledTasksPage() {
     pendingHandoff.current = undefined
   }, [handoff, hash, key, navigate, pathname, ready, search])
 
+  useEffect(() => {
+    if (!taskLink || !ready || handoff) return
+    let cancelled = false
+    function closeLink() {
+      const params = new URLSearchParams(search)
+      params.delete("taskId")
+      navigate({ pathname, search: params.toString(), hash }, { replace: true })
+    }
+    setTaskLinkFailed(false)
+    void schedulingClient.job(taskLink).then((job) => {
+      if (cancelled) return
+      editorReturn.current = { top: 0, actionId: "schedule-create" }
+      setEditor({ kind: "edit", job })
+      closeLink()
+    }, () => {
+      if (cancelled) return
+      setTaskLinkFailed(true)
+      closeLink()
+    })
+    return () => { cancelled = true }
+  }, [handoff, hash, navigate, pathname, ready, search, taskLink])
+
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0
   }, [view, jobFilter, cursor])
@@ -137,9 +162,7 @@ export function ScheduledTasksPage() {
   }, [])
 
   useLayoutEffect(() => {
-    if (editor) {
-      content.current?.querySelector<HTMLElement>("#schedule-task-name")?.focus({ preventScroll: true })
-    } else if (editorReturn.current) {
+    if (!editor && editorReturn.current) {
       const { top, actionId } = editorReturn.current
       editorReturn.current = undefined
       if (content.current) content.current.scrollTop = top
@@ -275,6 +298,7 @@ export function ScheduledTasksPage() {
       actionId: value.kind === "edit" ? `schedule-actions-${value.job.id}` : "schedule-create",
     }
     setError(undefined)
+    setTaskLinkFailed(false)
     setNotice(undefined)
     setTargets(null)
     setEditor(value)
@@ -297,9 +321,7 @@ export function ScheduledTasksPage() {
   function save(definition: TaskDefinition, action: "save" | "enable" | "test") {
     const job = editor?.kind === "edit" ? editor.job : null
     void perform(async () => {
-      if (isAutoApiBaseUrl(config.apiBaseUrl) || definition.agentId !== OPENCODE_DEFAULT_AGENT_ID) {
-        if (!await invoke<boolean>("check_directory_exists", { path: definition.workspace })) throw "workspace_unavailable"
-      }
+      await validateScheduleWorkspace(definition, config.apiBaseUrl)
       const previous = job ? { id: job.id, version: job.version } : undefined
       const saved = await schedulingClient.save(definition, action === "enable" || job?.enabled === true, previous)
       if (activeHandoff) clearDraftTextIfMatching(activeHandoff.sourceKey, activeHandoff.sourceText)
@@ -404,7 +426,7 @@ export function ScheduledTasksPage() {
           {native && (!status || status.state === "starting") && <p role="status" className="text-sm text-muted-foreground">{t("schedule.loading")}</p>}
           {native && status?.state === "unavailable" && <p role="status" className="rounded-lg border border-border p-3 text-sm">{reason(status.reason) ?? t("schedule.reason.scheduler_unavailable")}</p>}
           {readFailed && ready && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t("schedule.readFailed")}</p>}
-          {error && <p role="alert" className="rounded-lg border border-border p-3 text-sm text-red-700 dark:text-red-300">{error}</p>}
+          {(error || taskLinkFailed) && <p role="alert" className="rounded-lg border border-border p-3 text-sm text-red-700 dark:text-red-300">{error ?? t("schedule.actionFailed")}</p>}
           {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
           {!editor && ready && recoveryRun && <section aria-labelledby="schedule-recovery-title" className="grid gap-2 rounded-lg border border-border p-4 text-sm">
             <h2 id="schedule-recovery-title" className="font-medium">{t("schedule.recovery.title")}</h2>
@@ -421,7 +443,8 @@ export function ScheduledTasksPage() {
             </> : <Button type="button" size="sm" variant="outline" className="justify-self-start" disabled={busy}
               onClick={() => setRecoveringRunId(recoveryRun.id)}>{t("schedule.recovery.review")}</Button>}
           </section>}
-          {editor ? <ScheduleEditor job={editor.kind === "edit" ? editor.job : null} initialDefinition={activeHandoff?.definition}
+          {editor ? <ScheduleEditor job={editor.kind === "edit" ? editor.job : null}
+            initialDefinition={activeHandoff?.definition} initialSentence={activeHandoff?.sourceText}
             modes={modes} targets={targets} busy={busy} managed={isAutoApiBaseUrl(config.apiBaseUrl)}
             onCancel={activeHandoff ? closePage : () => setEditor(null)} onSave={save} />
           : canBrowse && <Tabs value={view} onValueChange={selectView} activationMode="manual" className="grid min-w-0 gap-4">

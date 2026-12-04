@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { useState } from "react"
-import { MemoryRouter } from "react-router-dom"
+import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, expect, test, vi } from "vitest"
 import { LeftSidebar } from "@/components/layout/left-sidebar"
 import { isMacOS } from "@/lib/platform"
@@ -53,6 +54,49 @@ test("Sidebar links to scheduled tasks, marks waiting runs and hides only schedu
   expect(screen.getByText("Ordinary report")).toBeInTheDocument()
   expect(screen.getByLabelText("schedule.pendingBadge")).toHaveTextContent("1")
   expect(invoke).toHaveBeenCalledWith("scheduling_request", { operation: "sessions", payload: { workspace: "/active" } })
+})
+
+test("AC-SCHED-028: only the current destination is highlighted as the sidebar navigates", async () => {
+  const user = userEvent.setup()
+  render(
+    <MemoryRouter>
+      <LeftSidebar />
+      <Routes>
+        <Route path="/" element={<h1>Home</h1>} />
+        <Route path="/scheduling" element={<h1>Scheduled tasks</h1>} />
+        <Route path="/session/:id" element={<h1>Existing session</h1>} />
+      </Routes>
+    </MemoryRouter>,
+  )
+
+  const create = screen.getByRole("button", { name: "sidebar.newTask" })
+  const scheduled = screen.getByRole("link", { name: "sidebar.scheduled" })
+  const session = screen.getByText("Ordinary report").closest("[data-session-row]")
+
+  expect(screen.getByRole("heading", { name: "Home" })).toBeVisible()
+  expect(create).not.toHaveAttribute("aria-current")
+  expect(create).not.toHaveClass("bg-[var(--sidebar-accent-hover)]")
+  expect(create).not.toHaveClass("bg-[var(--sidebar-accent)]")
+  expect(create).toHaveClass("hover:bg-[var(--sidebar-accent)]", "focus-visible:ring-2")
+  expect(scheduled).not.toHaveAttribute("aria-current")
+
+  await user.click(scheduled)
+  await user.unhover(scheduled)
+  expect(screen.getByRole("heading", { name: "Scheduled tasks" })).toBeVisible()
+  expect(scheduled).toHaveAttribute("aria-current", "page")
+  expect(create).not.toHaveAttribute("aria-current")
+
+  await user.click(screen.getByText("Ordinary report"))
+  expect(screen.getByRole("heading", { name: "Existing session" })).toBeVisible()
+  expect(session).toHaveClass("bg-[var(--sidebar-accent)]")
+  expect(scheduled).not.toHaveAttribute("aria-current")
+
+  act(() => screen.getByRole("button", { name: /^brand\.name/ }).focus())
+  await user.tab()
+  expect(create).toHaveFocus()
+  await user.keyboard("{Enter}")
+  expect(screen.getByRole("heading", { name: "Home" })).toBeVisible()
+  expect(session).not.toHaveClass("bg-[var(--sidebar-accent)]")
 })
 
 test("Expanded sidebar keeps task actions visible, groups extensions and puts search with history", async () => {

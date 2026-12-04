@@ -1,5 +1,5 @@
 // sidebar-extensions.e2e.ts — REAL-APP behavioral proof for the sidebar
-// task navigation and capability-extension shortcuts.
+// task navigation, scheduled task creation, and capability-extension shortcuts.
 //
 // jsdom can't prove routing/navigation intent end-to-end; this drives the REAL
 // rendered LeftSidebar in a real browser and asserts that clicking each shortcut
@@ -18,12 +18,18 @@ import { chromium, webkit, type Browser, type Page } from "playwright-core"
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DEFAULT_BRAND } from "@agent/brand"
+import { ScheduleService } from "../../../agent/acp-client/src/scheduling/schedule-service"
+import { ScheduleStore } from "../../../agent/acp-client/src/scheduling/schedule-store"
+import { createSchedulingRoutes } from "../../../agent/acp-client/src/scheduling/schedule-routes"
 import { SCHEDULED_TASKS_PATH } from "../src/lib/scheduling-client"
 
 const DIR = import.meta.dir
 const DESKTOP = join(DIR, "..")
 const ARCH = process.arch === "arm64" ? "aarch64" : "x86_64"
-const OPENCODE = join(DESKTOP, "src-tauri/binaries", `opencode-server-${ARCH}-apple-darwin`)
+const TARGET = process.platform === "darwin" ? `${ARCH}-apple-darwin`
+  : process.platform === "win32" ? `${ARCH}-pc-windows-msvc.exe` : `${ARCH}-unknown-linux-gnu`
+const OPENCODE = join(DESKTOP, "src-tauri/binaries", `opencode-server-${TARGET}`)
 const BUN = process.execPath
 const PW = "sidebar-extensions-e2e-pw"
 
@@ -63,6 +69,35 @@ const env = {
 }
 const auth = "Basic " + Buffer.from(`opencode:${PW}`).toString("base64")
 const titles = ["Plan the next release", "Review weekly notes"] as const
+const clock = Date.UTC(2040, 0, 2)
+const scheduleStore = new ScheduleStore(":memory:")
+const scheduler = new ScheduleService(scheduleStore, {
+  availabilityIssue: () => null,
+  now: () => clock,
+  prepare: async () => { throw new Error("UI acceptance cannot start a model turn") },
+  reconcile: async () => undefined,
+})
+const controlToken = "a".repeat(64)
+const scheduleRoutes = createSchedulingRoutes(scheduler, controlToken)
+
+async function schedulingFixture({ operation, payload }: { operation: string; payload?: Record<string, unknown> }) {
+  const readRoutes: Record<string, string> = {
+    status: "status", list: "jobs", job: "job", history: "history", sessions: "sessions", deliveryTargets: "delivery-targets",
+  }
+  const method = operation === "preview" ? "POST" : operation === "save" ? "PUT" : "GET"
+  const route = readRoutes[operation] ?? (operation === "preview" ? "preview" : operation === "save" ? "jobs" : undefined)
+  if (!route) throw new Error(`Unexpected scheduling fixture call: ${operation}`)
+  const query = new URLSearchParams()
+  if (method === "GET") for (const [key, value] of Object.entries(payload ?? {})) {
+    query.set(key, key === "creation" && value === true ? "1" : String(value))
+  }
+  const response = await scheduleRoutes.request(`/scheduling/${route}?${query}`, {
+    method, headers: { "X-Ultrawork-Schedule-Control": controlToken },
+    ...(method !== "GET" && { body: JSON.stringify(payload) }),
+  })
+  if (!response.ok) throw new Error(`Scheduling fixture returned ${response.status}: ${route}`)
+  return response.json()
+}
 
 const results: string[] = []
 const check = (name: string, ok: boolean, detail: string) => {
@@ -116,17 +151,19 @@ try {
   browser = engine === "webkit"
     ? await webkit.launch({ headless: true })
     : await chromium.launch({ channel: "chrome", headless: true })
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, timezoneId: "Asia/Shanghai" })
   page.setDefaultTimeout(5000)
-  await page.addInitScript(({ ws, pw, ports }) => {
+  await page.exposeFunction("schedulingFixture", schedulingFixture)
+  await page.addInitScript(({ ws, pw, ports, brand }) => {
     const handlers: Record<string, any> = {
+      get_startup_status: () => ({ state: "ready", brand }), get_opencode_profile: () => ({ kind: "managed" }),
       check_directory_exists: () => true, ensure_default_workspace: () => ws, login_shell_path: () => "",
       scan_workspace_changes: () => [], get_sidecar_credentials: () => ({ username: "opencode", password: pw }),
       get_sidecar_ports: () => ports,
       check_cli_connectors: () => [], "plugin:opener|open_url": () => null,
       "plugin:event|listen": () => 0, "plugin:event|unlisten": () => null,
+      scheduling_request: (args: object) => (window as any).schedulingFixture(args),
     }
-    ;(window as any).__ULTRAWORK_BROWSER_TEST__ = true
     // @ts-ignore — minimal Tauri IPC + event shim (see sidebar-select.e2e.ts).
     window.__TAURI_INTERNALS__ = { invoke: async (c: string, a: any) => handlers[c] ? handlers[c](a) : null, transformCallback: (cb: any) => cb, metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } }
     // @ts-ignore
@@ -135,7 +172,7 @@ try {
       localStorage.setItem("ultrawork-config", JSON.stringify({ apiBaseUrl: "", apiUsername: "opencode", apiPassword: pw, language: "en" }))
     }
     localStorage.setItem("workspace_path", ws)
-  }, { ws, pw: PW, ports })
+  }, { ws, pw: PW, ports, brand: DEFAULT_BRAND })
   await page.goto(origin, { waitUntil: "domcontentloaded" })
 
   // Sidebar chrome must render (expanded by default).
@@ -169,14 +206,97 @@ try {
   await page.setViewportSize({ width: 1280, height: 800 })
 
   const scheduled = page.locator("aside").getByRole("link", { name: "Scheduled Tasks" })
+  const newTask = page.locator("aside").getByRole("button", { name: "New Task", exact: true })
+  const newTaskBackground = () => newTask.evaluate((button) => getComputedStyle(button).backgroundColor)
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme })
+    await poll(`${colorScheme} theme`, () => page.locator(`html.${colorScheme}`).count().then(Boolean), 5000)
+    await page.mouse.move(800, 300)
+    const idleBackground = await scheduled.evaluate((link) => getComputedStyle(link).backgroundColor)
+    const actualBackground = await newTaskBackground()
+    allPass = check(`AC-SCHED-028: New Task has the idle navigation background in ${colorScheme} theme`,
+      actualBackground === idleBackground, `${actualBackground} / ${idleBackground}`) && allPass
+  }
+  await page.emulateMedia({ colorScheme: "light" })
+  await poll("light theme restored", () => page.locator("html.light").count().then(Boolean), 5000)
   const normalBackground = await scheduled.evaluate((link) => getComputedStyle(link).backgroundColor)
   await scheduled.click()
   await poll("scheduled route", async () => await scheduled.getAttribute("aria-current") === "page")
   await page.mouse.move(800, 300)
   await poll("scheduled active styling", async () => await scheduled.evaluate((link) => getComputedStyle(link).backgroundColor) !== normalBackground)
   allPass = check("scheduled link routes and highlights", new URL(page.url()).pathname === SCHEDULED_TASKS_PATH && await scheduled.getAttribute("aria-current") === "page", page.url()) && allPass
-  await page.locator("aside").getByRole("button", { name: "New Task" }).click()
+  const scheduledPageBackground = await newTaskBackground()
+  allPass = check("AC-SCHED-028: New Task stays idle on Scheduled Tasks", scheduledPageBackground === normalBackground, scheduledPageBackground) && allPass
+  await newTask.click()
   await poll("new task returns home", async () => new URL(page.url()).pathname === "/")
+
+  const originalBody = "发送使用现有技能制作的日报到测试群"
+  const implicitSentence = `每个工作日9点点，${originalBody}`
+  const originalSentence = `创建定时任务：${implicitSentence}`
+  const composer = page.getByRole("textbox")
+  const sentence = page.getByRole("textbox", { name: "Describe the schedule in one sentence" })
+  const form = page.getByRole("form", { name: "Create task" })
+  const instruction = form.getByRole("textbox", { name: /Instructions/ })
+  const name = form.getByRole("textbox", { name: /Task name/ })
+  await page.setViewportSize({ width: 900, height: 600 })
+  const createEnabled = page.getByRole("button", { name: "Create and enable", exact: true })
+  await composer.fill(originalSentence)
+  await poll("a complete explicit plan provides a ready Create and enable button", () => createEnabled.isEnabled(), 5000)
+  for (const [entry, source] of [["Review or edit", originalSentence], ["Set as scheduled task", implicitSentence]]) {
+    await composer.fill(source)
+    await page.getByRole("button", { name: entry, exact: true }).click()
+    await poll(`${entry} shows the original sentence and corrected instruction`, async () =>
+      await sentence.inputValue() === source && await instruction.inputValue() === originalBody &&
+      await name.inputValue() === originalBody, 5000)
+    await form.getByText("Monday–Friday at 09:00 · Asia/Shanghai", { exact: true }).waitFor()
+    await form.getByText(/^Next run · /).waitFor()
+    allPass = check(`AC-SCHED-026/027: ${entry} opens a read-only preview with corrected instructions`,
+      scheduleStore.jobs().jobs.length === 0 && scheduleStore.history().length === 0, "zero tasks and runs") && allPass
+    await page.getByRole("button", { name: "Cancel", exact: true }).click()
+    await poll("cancel returns the original Home draft", async () => await composer.inputValue() === source, 5000)
+  }
+  await composer.fill(originalSentence)
+  await poll("the explicit plan preview is ready after returning from details", () => createEnabled.isEnabled(), 5000)
+  await composer.press("Enter")
+  allPass = check("AC-SCHED-029: Enter in the composer leaves the plan in preview on Home",
+    new URL(page.url()).pathname === "/" && await composer.inputValue() === originalSentence &&
+    scheduleStore.jobs().jobs.length === 0 && scheduleStore.history().length === 0, "zero jobs and runs") && allPass
+  await createEnabled.press("Enter")
+  await page.getByText("Scheduled task created.", { exact: true }).waitFor()
+  await poll("the submitted Home draft is cleared", async () => await composer.inputValue() === "", 5000)
+  const [created] = scheduleStore.jobs().jobs
+  const createdDefinition = created && scheduleStore.jobDetail(created.id).definition
+  const weekly = createdDefinition?.schedule
+  allPass = check("AC-SCHED-029/030: the explicit action saves one enabled schedule without starting a run",
+    new URL(page.url()).pathname === "/" && scheduleStore.jobs().jobs.length === 1 && scheduleStore.history().length === 0 &&
+    created?.enabled === true && created.nextDue !== null && createdDefinition?.prompt === originalBody &&
+    weekly?.kind === "weekly" && weekly.time === "09:00" && weekly.timeZone === "Asia/Shanghai" &&
+    weekly.days.join(",") === "1,2,3,4,5", "one enabled schedule with the previewed time and instruction") && allPass
+  await page.getByRole("link", { name: "View task", exact: true }).click()
+  const linkedTask = page.getByRole("form", { name: "Edit task" })
+  const linkedName = linkedTask.getByRole("textbox", { name: /Task name/ })
+  await linkedName.waitFor()
+  allPass = check("AC-SCHED-029: View task opens the saved schedule",
+    new URL(page.url()).pathname === SCHEDULED_TASKS_PATH && await linkedName.inputValue() === originalBody &&
+    await linkedTask.getByRole("textbox", { name: /Instructions/ }).inputValue() === originalBody,
+    "saved name and instruction in the editor") && allPass
+  await linkedTask.getByRole("button", { name: "Cancel", exact: true }).click()
+  await page.getByRole("button", { name: "Create task", exact: true }).click()
+  await poll("blank editor focuses the sentence", () => sentence.evaluate((input) => input === document.activeElement), 5000)
+  await sentence.fill("每天早上8点提醒我喝水")
+  await poll("sentence fills the instruction without another action", async () => await instruction.inputValue() === "提醒我喝水", 5000)
+  const formFits = await form.evaluate((element) => element.scrollWidth <= element.clientWidth)
+  allPass = check("AC-SCHED-027: the editor and draft action fit a 900×600 window", formFits, "no horizontal overflow") && allPass
+  await form.getByRole("button", { name: "Save draft", exact: true }).click()
+  await poll("draft is written to the isolated ledger", async () => scheduleStore.jobs().jobs.length === 2, 5000)
+  const draft = scheduleStore.jobs().jobs.find((job) => job.id !== created?.id)
+  const savedDefinition = draft && scheduleStore.jobDetail(draft.id).definition
+  allPass = check("AC-SCHED-027: explicit Save draft writes the visible instruction and plan",
+    draft?.enabled === false && savedDefinition?.prompt === "提醒我喝水" && savedDefinition?.schedule.time === "08:00" &&
+    savedDefinition?.schedule.timeZone === "Asia/Shanghai" && scheduleStore.history().length === 0, "one draft and zero runs") && allPass
+  await newTask.click()
+  await poll("new task returns home", async () => new URL(page.url()).pathname === "/")
+  await page.setViewportSize({ width: 1280, height: 800 })
 
   const aside = page.locator("aside")
   const history = aside.getByRole("region", { name: "History" })
@@ -229,6 +349,9 @@ try {
   await poll("clicking a history row while an empty field is open picks the intended session", async () =>
     new URL(page.url()).pathname === `/session/${expectedSession}`)
   allPass = check("closing the empty search still opens the row clicked", !await searchInput.isVisible(), titles[0]) && allPass
+  await page.mouse.move(800, 300)
+  const sessionPageBackground = await newTaskBackground()
+  allPass = check("AC-SCHED-028: New Task stays idle on an existing session", sessionPageBackground === normalBackground, sessionPageBackground) && allPass
   await aside.getByRole("button", { name: "New Task", exact: true }).click()
   await poll("new task returns home", async () => new URL(page.url()).pathname === "/")
 
@@ -310,6 +433,7 @@ try {
   viteReservation.stop()
   opencodeReservation.stop()
   if (browser) await browser.close()
+  await scheduler.close()
   for (const p of procs) try { p.kill() } catch {}
   try { rmSync(tmp, { recursive: true, force: true }) } catch {}
 }

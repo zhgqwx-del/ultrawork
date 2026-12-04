@@ -1,6 +1,11 @@
 import type { Schedule } from "./scheduling-client"
 
 type Frequency = { kind: "daily" } | { kind: "weekly"; days: number[] } | { kind: "once"; date: string }
+type ScheduleSentence = { prompt: string; schedule: Schedule }
+export type ScheduleSentenceResult = ({ ok: true } & ScheduleSentence) | {
+  ok: false
+  reason: "pattern" | "time" | "instruction" | "multipleTimes" | "timeZone"
+}
 
 const weekdayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 const chineseWeekdays = "日一二三四五六"
@@ -16,12 +21,14 @@ const clockSeparator = /^\s*(?:[,，]\s*)?(?:at\s+)?/i
 const hourNumber = "(?:[0-9]{1,2}|[零〇一二两兩三四五六七八九十]{1,3})"
 const chinesePeriod = "(?:(?<period>凌晨|早上|上午|中午|下午|晚上)\\s*)?"
 const colonClock = new RegExp(`^${chinesePeriod}(?<hour>${hourNumber}):(?<minute>[0-9]{2})(?:\\s*(?<meridiem>[ap]\\.?m\\.?)(?![a-z]))?(?![0-9a-z])`, "i")
-const chineseClock = new RegExp(`^${chinesePeriod}(?<hour>${hourNumber})\\s*[点點时時](?:\\s*(?<half>半)|\\s*(?<minute>${hourNumber})\\s*分)?`)
+// Consume a repeated unit only before punctuation. In 9点点名 the second 点 starts the instruction.
+const chineseClock = new RegExp(`^${chinesePeriod}(?<hour>${hourNumber})\\s*(?<unit>[点點时時])(?:\\k<unit>(?=\\s*[,，、:：;；.。])|\\s*(?<half>半)|\\s*(?<minute>${hourNumber})\\s*分)?`)
 const englishClock = /^(?<hour>[0-9]{1,2})\s*(?<meridiem>[ap]\.?m\.?)(?![a-z0-9])/i
 const promptSeparator = /^[\s,，、:：;；.。]+/
 const clockConjunction = /^(?:[-–—~～到至和或]|(?:and|or|to|until)\b)\s*/i
 const clauseSeparator = /[;；。!！?？,，]|\s+(?:and|or|then)\s+|同时|同時|然后|然後|以及|另外/i
-const unsupportedClockSuffix = /^(?:左右|以后|以後|之后|之後|之前|北京时间|北京時間|[+-][0-9]{2}:[0-9]{2}|(?:[a-z]+\/[a-z_]+|UTC|GMT|PST|PDT|EST|EDT|CST|CDT|MST|MDT|CET|CEST|JST|KST|SGT|HKT)\b)/i
+const unsupportedClockSuffix = /^(?:左右|以后|以後|之后|之後|之前)/
+const timeZoneSuffix = /^(?:北京时间|北京時間|[+-][0-9]{2}:[0-9]{2}|(?:[a-z]+\/[a-z_]+|UTC|GMT|PST|PDT|EST|EDT|CST|CDT|MST|MDT|CET|CEST|JST|KST|SGT|HKT)\b)/i
 const dayMilliseconds = 86_400_000
 
 const periodRanges: Record<string, readonly [number, number]> = {
@@ -108,39 +115,48 @@ function clockTime({ hour, minute, half, period, meridiem }: Record<string, stri
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`
 }
 
-/** Interpret a single schedule before an instruction. Save and enable remain explicit form actions. */
-export function parseScheduleSentence(input: string, timeZone: string, now = Date.now()): { prompt: string; schedule: Schedule } | null {
-  if (!timeZone || /^[+-]/.test(timeZone)) return null
+/** Interpret a single schedule before an instruction. */
+export function readScheduleSentence(input: string, timeZone: string, now = Date.now()): ScheduleSentenceResult {
+  if (!timeZone || /^[+-]/.test(timeZone)) return { ok: false, reason: "timeZone" }
   let formatter: Intl.DateTimeFormat
   try {
     formatter = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
   } catch {
-    return null
+    return { ok: false, reason: "timeZone" }
   }
 
   const sentence = input.trimStart()
   // These substitutions preserve lengths so the model instruction can retain the original text.
   const syntax = sentence.replace(/[０-９：]/g, (char) => char.normalize("NFKC"))
   const head = readFrequency(syntax, formatter, now)
-  if (!head) return null
+  if (!head) return { ok: false, reason: "pattern" }
   const suffix = syntax.slice(head.length)
   const separator = clockSeparator.exec(suffix)![0]
   const clock = clockAtStart(suffix.slice(separator.length))
   const time = clock?.groups ? clockTime(clock.groups) : null
-  if (!clock || !time) return null
+  if (!clock || !time) return { ok: false, reason: "time" }
 
   const promptStart = head.length + separator.length + clock[0].length
   const remainder = syntax.slice(promptStart)
   const delimiter = promptSeparator.exec(remainder)?.[0] ?? ""
   const promptSyntax = remainder.slice(delimiter.length)
+  if (!promptSyntax.trim()) return { ok: false, reason: "instruction" }
+  if (timeZoneSuffix.test(promptSyntax)) return { ok: false, reason: "timeZone" }
+  if (/^[.:]?[0-9]/.test(remainder) || unsupportedClockSuffix.test(promptSyntax)) return { ok: false, reason: "time" }
   const afterConjunction = promptSyntax.replace(clockConjunction, "")
-  if (!promptSyntax.trim() || /^[.:]?[0-9]/.test(remainder) || unsupportedClockSuffix.test(promptSyntax) ||
-    clockAtStart(afterConjunction) || (afterConjunction !== promptSyntax && /^[0-9]/.test(afterConjunction))) return null
+  if (clockAtStart(afterConjunction) || (afterConjunction !== promptSyntax && /^[0-9]/.test(afterConjunction))) {
+    return { ok: false, reason: "multipleTimes" }
+  }
   if (promptSyntax.split(clauseSeparator).some((clause) => {
     const trimmed = clause.trimStart()
     const next = readFrequency(trimmed, formatter, now)
     return next && clockAtStart(trimmed.slice(next.length).replace(clockSeparator, ""))
-  })) return null
+  })) return { ok: false, reason: "multipleTimes" }
 
-  return { prompt: sentence.slice(promptStart + delimiter.length), schedule: { ...head.frequency, time, timeZone } }
+  return { ok: true, prompt: sentence.slice(promptStart + delimiter.length), schedule: { ...head.frequency, time, timeZone } }
+}
+
+export function parseScheduleSentence(input: string, timeZone: string, now?: number): ScheduleSentence | null {
+  const result = readScheduleSentence(input, timeZone, now)
+  return result.ok ? { prompt: result.prompt, schedule: result.schedule } : null
 }

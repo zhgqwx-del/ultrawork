@@ -185,6 +185,154 @@ test("AC-SCHED-009/013/015: only status is public to callers without the native 
       mode_kind: "single", job_title: task.title }] })
 })
 
+test("AC-SCHED-030: homepage creation returns the saved schedule after the preview time passes", async () => {
+  let now = due - 1000
+  let preparations = 0
+  const store = new ScheduleStore(database)
+  const service = new ScheduleService(store, {
+    now: () => now,
+    availabilityIssue: () => null,
+    prepare: async () => { preparations++; throw new Error("Unexpected prompt") },
+    reconcile: async () => undefined,
+  })
+  services.push(service)
+  const app = createSchedulingRoutes(service, auth["X-Ultrawork-Schedule-Control"])
+  const creationId = "8c4e61d7-3f95-4a0b-9e13-4ba1df711a52"
+  const create = (definition: TaskDefinition, id = creationId) => app.request("/scheduling/jobs", {
+    method: "PUT", headers: auth, body: JSON.stringify({ definition, enabled: true, creationId: id }),
+  })
+  const preview = await app.request("/scheduling/preview", {
+    method: "POST", headers: auth, body: JSON.stringify({ schedule: task.schedule }),
+  })
+  expect(await preview.json()).toEqual({ nextDue: due })
+  now = due + 1000
+  const response = await create(task)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({
+    state: "saved", id: creationId, version: 1, title: task.title, enabled: true,
+    nextDue: due + 86_400_000, autoPaused: false, timeZone: "UTC",
+  })
+  expect(store.history(creationId)).toEqual([])
+
+  const expiredId = "2bc29488-4366-4b2b-964d-f8a36e62b265"
+  const expired = await create({ ...task, schedule: { ...task.schedule, kind: "once", date: "2026-12-01" } }, expiredId)
+  expect(expired.status).toBe(422)
+  expect(await expired.json()).toEqual({ error: "invalid_schedule" })
+  expect(await (await app.request(`/scheduling/job?jobId=${expiredId}&creation=1`, { headers: auth })).json())
+    .toEqual({ state: "missing", id: expiredId })
+
+  store.setAutoPaused(true, now)
+  const pausedId = "277c38a1-4fa1-4d3d-971e-088fdf05946b"
+  const paused = await create(task, pausedId)
+  expect(paused.status).toBe(200)
+  expect(await paused.json()).toMatchObject({ state: "saved", id: pausedId, enabled: true, autoPaused: true })
+  now = due + 86_400_000
+  await service.tick()
+  expect(store.history(pausedId)).toEqual([])
+  expect(store.history(creationId)).toEqual([])
+  expect(preparations).toBe(0)
+})
+
+test("AC-SCHED-031: fixed creation IDs are private, survive reopen and identify edited or deleted tasks", async () => {
+  const creationId = "75287cce-d6e5-4145-a45f-156d6bdaebb3"
+  const otherId = "30ba21f9-71b7-47df-bb57-c2616c02348a"
+  const target = { id: "target", label: "Test target", channelType: "dingtalk" }
+  let listCalls = 0
+  let sendCalls = 0
+  let availableTarget = true
+  let pausedTargetLookup!: () => void
+  let releaseTargetLookup!: () => void
+  const targetLookupStarted = new Promise<void>((resolve) => { pausedTargetLookup = resolve })
+  const holdTargetLookup = new Promise<void>((resolve) => { releaseTargetLookup = resolve })
+  const dependencies = {
+    now: () => due - 1000,
+    availabilityIssue: () => null,
+    prepare: async () => { throw new Error("Unexpected prompt") },
+    reconcile: async () => undefined,
+    delivery: {
+      async list() {
+        listCalls++
+        if (listCalls === 1) {
+          pausedTargetLookup()
+          await holdTargetLookup
+          return []
+        }
+        return availableTarget ? [target] : []
+      },
+      async readResult() { return undefined },
+      async send() { sendCalls++; return "sent" as const },
+    },
+  }
+  const first = new ScheduleService(new ScheduleStore(database), dependencies)
+  const peer = new ScheduleService(new ScheduleStore(database), dependencies)
+  services.push(first, peer)
+  const route = (service: ScheduleService) => createSchedulingRoutes(service, auth["X-Ultrawork-Schedule-Control"])
+  const app = route(first)
+  const storedBeforeUpgrade = first.save(task, false)
+  const definition = { ...task, deliveryTargetId: target.id }
+  const request = (service: ScheduleService, id: string, changes: object = {}, headers: HeadersInit = auth) =>
+    route(service).request("/scheduling/jobs", {
+      method: "PUT", headers, body: JSON.stringify({ definition, enabled: true, creationId: id, ...changes }),
+    })
+  const receiptPath = `/scheduling/job?jobId=${creationId}&creation=1`
+  expect((await app.request(receiptPath)).status).toBe(403)
+  expect((await request(first, creationId, {}, {})).status).toBe(403)
+  expect((await request(first, creationId, { previous: storedBeforeUpgrade })).status).toBe(400)
+  expect((await request(first, creationId, { enabled: false })).status).toBe(400)
+  expect((await request(first, "not-a-uuid")).status).toBe(400)
+  expect(await (await app.request("/scheduling/status", { headers: auth })).json()).toMatchObject({
+    state: "ready", supportsCreationId: true,
+  })
+
+  const firstRequest = Promise.resolve(request(first, creationId))
+  const reachedLookup = await Promise.race([targetLookupStarted.then(() => true), firstRequest.then(() => false)])
+  expect(reachedLookup).toBe(true)
+  const peerResponse = await request(peer, creationId)
+  releaseTargetLookup()
+  const responses = [await firstRequest, peerResponse]
+  for (const response of responses) {
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ state: "saved", id: creationId, version: 1 })
+  }
+  expect(first.store.jobs().jobs).toHaveLength(2)
+  expect(first.store.jobDetail(creationId).definition.deliveryTargetId).toBe(target.id)
+  expect(first.store.history(creationId)).toEqual([])
+  expect(sendCalls).toBe(0)
+  await first.close()
+  await peer.close()
+
+  const oldLedger = new Database(database, { readonly: true })
+  try {
+    expect(oldLedger.query("PRAGMA user_version").get()).toEqual({ user_version: 11 })
+  } finally {
+    oldLedger.close()
+  }
+  const reopened = new ScheduleService(new ScheduleStore(database), dependencies)
+  services.push(reopened)
+  const reopenApp = route(reopened)
+  expect(await (await reopenApp.request(receiptPath, { headers: auth })).json())
+    .toMatchObject({ state: "saved", id: creationId, version: 1 })
+  expect(await (await reopenApp.request(`/scheduling/job?jobId=${storedBeforeUpgrade.id}`, { headers: auth })).json())
+    .toMatchObject({ ...storedBeforeUpgrade, definition: task })
+
+  const changed = reopened.save({ ...task, title: "Edited" }, false, { id: creationId, version: 1 })
+  const previousListCalls = listCalls
+  availableTarget = false
+  const retried = await request(reopened, creationId.toUpperCase())
+  expect(retried.status).toBe(200)
+  expect(await retried.json()).toMatchObject({ state: "saved", ...changed, title: "Edited", enabled: false, nextDue: null })
+  expect(listCalls).toBe(previousListCalls)
+  reopened.store.delete(changed)
+  expect(await (await request(reopened, creationId)).json()).toEqual({ state: "deleted", id: creationId })
+  expect(await (await reopenApp.request(receiptPath, { headers: auth })).json()).toEqual({ state: "deleted", id: creationId })
+  expect((await reopenApp.request(`/scheduling/job?jobId=${creationId}`, { headers: auth })).status).toBe(404)
+
+  availableTarget = true
+  expect(await (await request(reopened, otherId)).json()).toMatchObject({ state: "saved", id: otherId, version: 1 })
+  expect(reopened.store.jobs().jobs.map((job) => job.id)).toEqual([storedBeforeUpgrade.id, otherId])
+  expect(sendCalls).toBe(0)
+})
+
 test("AC-SCHED-019: newest accepted run is in the first page despite matching timestamps", async () => {
   const store = new ScheduleStore(":memory:")
   const service = new ScheduleService(store, {
