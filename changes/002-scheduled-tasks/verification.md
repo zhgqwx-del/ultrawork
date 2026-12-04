@@ -505,7 +505,7 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 - 从仓库根运行 `bun run --bun turbo run typecheck`，9 个包通过。`test-plan.md` 中的三个调度服务套件共 30 项通过。`python3 -B scripts/check_traceability.py`、`bun run --bun scripts/check-docs.ts`、`bun run --bun scripts/gen-zh-hant.ts --check` 与 `git diff --check` 通过。
 - 在 `packages/client/desktop` 运行 `bun run --bun e2e/sidebar-extensions.e2e.ts`，设置 `E2E_ENGINE=webkit` 后运行同一脚本。WebKit 引擎安装在隔离的临时测试目录中。同一候选工作区在 Chrome 和 WebKit 各通过 35 项检查。
 
-第一批源码与本机复测完成。macOS、Windows 和 Linux 的原生安装包仍按发布验收补跑，三平台 CI 尚未运行。本次给 Windows 的现有定时任务测试步骤补齐解析、草稿交接与侧栏用例。第二批 AC-SCHED-029 至 031 保持待实施。
+第一批独立交付时，源码与本机复测完成，已给 Windows 的定时任务步骤补齐解析、草稿交接与侧栏用例。第二批及三平台证据见后续联合验收。 [联合验收结果](#最终候选与原生对照)
 
 ## 创建体验第二批与联合验收
 
@@ -530,3 +530,23 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 
 - 联合补验用「每天9点提醒我喝水，下午5点提醒我写纪要」在首页复现普通聊天分流。保留首句明确的提醒意图后，显示多时点提示，按 Enter 不会创建计划或发送消息；调度意图和首页定向复测 94 项通过。
 - 首页创建补验复现了在校验或写入期间离开而丢失回执、同一 WebView 回读成功后遗留原草稿、以及重试被拒绝后失去待核对 ID。分别增加回归。返回首页可查看当次结果，已确认保存时仅清除仍匹配的原草稿，拒绝重试时保留 ID 直到权威查询完成。首页与回执定向 27 项通过。完整应用重开从品牌内的 UUID 恢复，只查询。
+
+### 最终候选与原生对照
+
+产品源码 `2efc10e3b7d4c002cde7435888c137575fc840df`。本机 127 个桌面测试文件、1238 项通过，Chrome 与 WebKit 各通过 38 项端到端检查。服务定向 33 项和原生控制链 Rust 8 项通过。 [最终候选三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282878137) · [两品牌安装包验收构建](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282901228)
+
+- macOS 签名包预检用 `fc8576b9` 的 Ultrawork Universal DMG，SHA-256 `85932ec160cb0b20d9ef320fad91c49e63bf86069600ac3e09980fcd6f2fa5aa`。只读挂载并复制到含中文和空格的路径，签名和五个双架构程序核对通过。通过 LaunchServices 启动，分别隔离 HOME、XDG 和 WebKit 数据，在真实 `tauri://localhost` 输入「每个工作日9点点」测试句。按 Enter 后账本为零任务、零运行。点击专用按钮后仅一条周一至周五 09:00 的启用任务、零运行，回执链接打开对应任务。空白新增仅展示一句话入口，输入后显示名称、指令和计划，取消无需写入。 [预检归档](https://github.com/zhgqwx-del/ultrawork/actions/runs/47281247815/artifacts/15815828423)
+- AC-SCHED-031 原生回退预检使用官方 `v0.3.16` Universal DMG，SHA-256 `4590547762281b601f9b9fc422cb7677c6e907055a6dfbcc7433d970f81e5038`。使用包内 ACP 生成带历史的版本 11 账本。两批首个本地产物读取旧任务与历史，完成一次固定 ID 防重创建。原 `v0.3.16` ACP 重开同一账本后读取两代任务及历史、编辑并执行一次。另以精确标签源码在独立账本重复验证。 [基线发行页](https://github.com/zhgqwx-del/ultrawork/releases/tag/v0.3.16)
+
+| 最终候选验收 | 实测结果 |
+| --- | --- |
+| macOS、Windows、Linux CI | 产品提交与验收探针提交 `c94fb775437621433b1cf38d8979488f98e35e5f` 各有 16/16 作业通过。产品提交首轮 macOS Node 的既有 SVG 图标居中测试超过 5 秒测试上限，同一提交只重跑该作业后通过。 [产品提交 CI 第 2 次运行](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282878137/attempts/2) · [最终验收探针 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47295755115) |
+| macOS 两品牌 Universal DMG | 两个实际归档均通过 SHA-256、只读挂载、Developer ID、严格签名、Gatekeeper 和公证校验。各五个程序均为 ARM64＋x86_64。在 Apple Silicon 运行随包侧车，两品牌分别通过 25 项和 23 项探针，包括固定 ID 去重、到期运行及重启，以及 Ultrawork 包的原版 ACP 回退。Ultrawork DMG `94dbadd6ee8117f57fcfca97063ca4948fcbad130bd3bfa956f2a6f4aeba7259`，MyWork DMG `7709e4bd6a179d4cfcfa6e3d7a50702372efe7cccb9023580456a9efdd186020`。 [Ultrawork 归档](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282901228/artifacts/15817317395) · [MyWork 归档](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282901228/artifacts/15816698439) |
+| macOS Ultrawork 实际窗口 | `tauri://localhost` 及四个随包侧车就绪。隔离 WebKit 与工作区中，多时点提醒显示提示，按 Enter 后零任务、零运行、零 OpenCode 会话。工作日重复时间单位正确预览为周一至周五 09:00，专用按钮保存一条启用任务、零运行，回执打开准确任务。空白新增仅展示一句话入口，输入「每天早上9点提醒我喝水」后出现可编辑的名称、指令和计划，取消没有新增任务。退出清理宿主及四个子进程。签名 MyWork 的同标识用户应用运行中，产品宿主启动证据来自此次先前的两品牌独立开发包。 |
+| Windows 两品牌 NSIS、离线 NSIS 和 MSI | 三种安装器的实际安装、启动、清理和卸载均覆盖。Server 2025 的双品牌 NSIS 原生窗口验证还通过关窗隐藏、后台到期一次、Action Center 通知、托盘唤回原 HWND。首页 Enter 零写入，按钮登记一条启用的未来任务，运行总数不变。 [双品牌窗口](https://github.com/zhgqwx-del/ultrawork/actions/runs/47287984706) · [MyWork 三安装器](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282901228/job/144872652228) · [Ultrawork MSI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47289208655) · [Ultrawork 离线 NSIS](https://github.com/zhgqwx-del/ultrawork/actions/runs/47295792658) |
+| Fedora 44 两品牌 RPM | 实际安装、四个侧车与调度就绪、关窗到期一次、原生通知、托盘唤回、清理及 DNF 卸载通过。 [双品牌作业](https://github.com/zhgqwx-del/ultrawork/actions/runs/47287985190) |
+| Ubuntu 22.04 两品牌 DEB | 实际安装、四个侧车和调度就绪、原生关窗、到期运行一次、XFCE 通知、托盘唤回同一窗口、清理及卸载通过。真实输入框按 Enter 保留预览、账本零写入，激活专用按钮只新增一条启用的未来任务且零运行。WebKitGTK 2.50.4 与 Jammy AT-SPI 的角色编号和文本接口差异、长句回读截断均在验收探针中处理。使用精确标签及可编辑状态、XTEST 输入和单行唯一测试句，断言账本完整指令与计划。产品工件保持相同。 [控件树诊断](https://github.com/zhgqwx-del/ultrawork/actions/runs/47288974769) · [长句诊断](https://github.com/zhgqwx-del/ultrawork/actions/runs/47294328727) · [双品牌最终通过](https://github.com/zhgqwx-del/ultrawork/actions/runs/47295797237) |
+
+候选打包复验中的 MyWork macOS 上一轮止于 `bundle_dmg.sh`。现有日志没有脚本的下游错误，未定位成产品缺陷。最终候选相同签名和布局门禁通过。Ultrawork Windows 上传了全部工件。原串联安装的 runner 与 GitHub 失联，Server 2022 串联复验也在时限后取消，两者均未留下定位日志。同一归档的三种安装器拆开复验均通过。 [前一轮 DMG 失败](https://github.com/zhgqwx-del/ultrawork/actions/runs/47281247815/job/144867182411) · [Windows runner 失联](https://github.com/zhgqwx-del/ultrawork/actions/runs/47282901228/job/144872652380) · [Server 2022 串联复验](https://github.com/zhgqwx-del/ultrawork/actions/runs/47292768046)
+
+原生覆盖边界。macOS 实际运行于 Apple Silicon。Windows 与 Ubuntu 的原生首页测试使用英文测试句和系统键盘事件，中文输入法组字覆盖来自桌面交互用例。Windows/Linux 的实际设备休眠和唤醒仍为首版已确认延期场景。验收使用签名或托管测试安装工件，未推送发行标签。 [首版发行决定](#v0316-发行决定)
