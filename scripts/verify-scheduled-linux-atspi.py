@@ -64,18 +64,12 @@ def scoped_nodes(pid, title):
 
 def describe_tree(nodes):
     entries = []
-    informative_roles = (
-        Atspi.Role.DOCUMENT_WEB, Atspi.Role.DOCUMENT_TEXT, Atspi.Role.ALERT,
-        Atspi.Role.HEADING, Atspi.Role.ENTRY, Atspi.Role.TEXT, Atspi.Role.PARAGRAPH,
-        Atspi.Role.STATIC, Atspi.Role.PUSH_BUTTON, Atspi.Role.STATUS_BAR,
-    )
-    for index, node in enumerate(nodes):
+    for index, node in enumerate(nodes[:52]):
         try:
             role = node.get_role()
-            if index >= 12 and role not in informative_roles:
-                continue
             label = {
-                "role": node.get_role_name(), "pid": node.get_process_id(), "name": node.get_name()[:140],
+                "role": node.get_role_name(), "roleId": int(role),
+                "pid": node.get_process_id(), "name": node.get_name()[:140],
                 "children": node.get_child_count(),
                 "showing": states(node, Atspi.StateType.SHOWING),
                 "enabled": states(node, Atspi.StateType.ENABLED),
@@ -85,54 +79,48 @@ def describe_tree(nodes):
             for key in ("tag", "placeholder-text"):
                 if attrs.get(key):
                     label[key] = attrs[key][:140]
-            if role in (Atspi.Role.HEADING, Atspi.Role.PARAGRAPH, Atspi.Role.STATIC, Atspi.Role.STATUS_BAR):
+            if attrs.get("tag") in ("h1", "h2", "p") or role == Atspi.Role.STATUS_BAR:
                 text = node.get_text_iface()
                 if text is not None:
                     label["text"] = text.get_text(0, min(text.get_character_count(), 140))
             entries.append(label)
         except GLib.Error as error:
             entries.append({"index": index, "error": str(error)[:140]})
-        if len(entries) >= 52:
-            break
     return {"descendants": len(nodes), "entries": entries}
 
 
 def has_exact_text(node, label):
-    if node.get_name() == label:
-        return True
-    if node.get_role() not in (Atspi.Role.HEADING, Atspi.Role.LABEL, Atspi.Role.PARAGRAPH, Atspi.Role.STATIC, Atspi.Role.TEXT):
-        return False
     text = node.get_text_iface()
-    return text is not None and text.get_text(0, -1) == label
+    return node.get_name() == label or (text is not None and text.get_text(0, -1).strip() == label)
 
 
-def require_one(candidates, nodes, label):
+def require_one(candidates, label):
     if len(candidates) != 1:
-        observed = [(node.get_role_name(), node.get_name()) for node in nodes
-                    if node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT, Atspi.Role.PUSH_BUTTON, Atspi.Role.HEADING)]
-        raise RuntimeError(f"Expected exactly one {label}; found {len(candidates)}; observed named roles: {observed[:40]!r}")
+        raise RuntimeError(f"Expected exactly one {label}; found {len(candidates)}")
     return candidates[0]
 
 
 def editor(nodes):
-    candidates = [node for node in nodes if node.get_role() in (Atspi.Role.ENTRY, Atspi.Role.TEXT)
+    # WebKitGTK 2.50.4 skips Footer in its private role enum, shifting Entry
+    # and Heading when the server's results are read by libatspi. It also
+    # exposes Text, but not EditableText, for the real HTML textarea.
+    tagged = [(node, node.get_attributes() or {}) for node in nodes]
+    candidates = [(node, attrs) for node, attrs in tagged if attrs.get("tag") == "textarea"
                   and states(node, Atspi.StateType.SHOWING, Atspi.StateType.EDITABLE, Atspi.StateType.ENABLED)
-                  and node.get_editable_text_iface() is not None]
-    named = [node for node in candidates
-             if PLACEHOLDER in (node.get_name(), node.get_attributes().get("placeholder-text"))]
+                  and node.get_text_iface() is not None]
+    named = [node for node, attrs in candidates if PLACEHOLDER in (node.get_name(), attrs.get("placeholder-text"))]
     if named:
-        return require_one(named, nodes, f"visible editable field named {PLACEHOLDER!r}")
-    # WebKitGTK versions differ in whether an unlabelled textarea exposes its
-    # placeholder to AT-SPI. A separate exact Home heading plus the only
-    # editable field in its scoped window is sufficient to identify it.
-    if any(node.get_role() == Atspi.Role.HEADING and has_exact_text(node, HOME_HEADING) for node in nodes):
-        return require_one(candidates, nodes, "editable field in the verified Home view")
+        return require_one(named, f"visible editable textarea named {PLACEHOLDER!r}")
+    if any(attrs.get("tag") == "h1" and states(node, Atspi.StateType.SHOWING)
+           and has_exact_text(node, HOME_HEADING) for node, attrs in tagged):
+        return require_one([node for node, _ in candidates], "editable textarea in the verified Home view")
     raise RuntimeError(f"The accessible Home view was not identified by {HOME_HEADING!r} or {PLACEHOLDER!r}")
 
 
 def create_button(nodes):
     return require_one([node for node in nodes if node.get_role() == Atspi.Role.PUSH_BUTTON
-                        and node.get_name() == CREATE and states(node, Atspi.StateType.SHOWING)], nodes, repr(CREATE))
+                        and node.get_name() == CREATE and states(node, Atspi.StateType.SHOWING)
+                        and (node.get_attributes() or {}).get("tag") == "button"], repr(CREATE))
 
 
 def value(node):
