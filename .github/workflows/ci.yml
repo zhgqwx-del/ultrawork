@@ -126,6 +126,14 @@ jobs:
         run: >-
           bun run --bun vitest run
           src/__tests__/components/schedule-editor.test.tsx
+          src/__tests__/lib/parse-schedule-sentence.test.ts
+          src/__tests__/lib/chat-schedule-intent.test.ts
+          src/__tests__/lib/use-chat-schedule.test.tsx
+          src/__tests__/lib/use-schedule-creation.test.tsx
+          src/__tests__/pages/chat-schedule-draft.test.tsx
+          src/__tests__/pages/home-schedule-creation.test.tsx
+          src/__tests__/pages/scheduling-entries.test.tsx
+          src/__tests__/pages/scheduling-close.test.tsx
           src/__tests__/pages/scheduling-route.test.tsx
           src/__tests__/lib/scheduled-notifications.test.tsx
       # Unit tests run on macOS + Linux. Skipped on Windows: several timer-heavy

@@ -6,10 +6,13 @@
  * Optional --target <native-tauri-triple> selects existing binaries.
  * --binaries-dir <dir> probes an unpacked application's actual sidecars instead
  * (without the source tree's -target suffix), including relocated/Unicode paths.
+ * --rollback-acp <file> with --schedules uses the exact previous installed ACP
+ * to exercise upgrade and rollback within the same isolated scheduler fixture.
  */
 import assert from "node:assert/strict"
+import { Database } from "bun:sqlite"
 import { spawn, type ChildProcess } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { createServer, type Server } from "node:net"
@@ -35,13 +38,18 @@ const binaryDirectoryIndex = argv.indexOf("--binaries-dir")
 const binaryDirectoryArg = binaryDirectoryIndex < 0 ? undefined : argv[binaryDirectoryIndex + 1]
 if (binaryDirectoryIndex >= 0 && (!binaryDirectoryArg || binaryDirectoryArg.startsWith("--"))) throw new Error("--binaries-dir requires a directory")
 const binaryDirectory = binaryDirectoryArg ? resolve(binaryDirectoryArg) : undefined
+const rollbackIndex = argv.indexOf("--rollback-acp")
+const rollbackBinaryArg = rollbackIndex < 0 ? undefined : argv[rollbackIndex + 1]
+if (rollbackIndex >= 0 && (!rollbackBinaryArg || rollbackBinaryArg.startsWith("--"))) throw new Error("--rollback-acp requires an ACP binary")
+const rollbackBinary = rollbackBinaryArg ? resolve(rollbackBinaryArg) : undefined
 const keep = argv.includes("--keep")
 const schedules = argv.includes("--schedules")
+if (rollbackBinary) assert(schedules && existsSync(rollbackBinary), "--rollback-acp requires --schedules and an existing ACP binary")
 const models = argv.includes("--models") || schedules
 const agents = argv.includes("--agents") || models
 if (!target || target !== nativeTarget()) throw new Error("--target must name this machine's native Tauri target")
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === "--target" || argv[i] === "--binaries-dir") { i++; continue }
+  if (argv[i] === "--target" || argv[i] === "--binaries-dir" || argv[i] === "--rollback-acp") { i++; continue }
   if (!["--keep", "--agents", "--models", "--schedules"].includes(argv[i])) throw new Error(`Unknown argument: ${argv[i]}`)
 }
 const binaries = Object.fromEntries(ROLES.map((role) => [role, binaryDirectory
@@ -149,7 +157,7 @@ function isolatedEnv(instance: Instance): NodeJS.ProcessEnv {
   }
 }
 
-function launch(instance: Instance, role: Role): OwnedChild {
+function launch(instance: Instance, role: Role, binary = binaries[role]): OwnedChild {
   const args = role === "opencode"
     ? ["serve", "--port", String(instance.ports.opencode), "--hostname", "127.0.0.1"]
     : ["--brand-context", instance.contextFile]
@@ -160,7 +168,7 @@ function launch(instance: Instance, role: Role): OwnedChild {
   const scheduleControl = role === "acp" ? instance.scheduleControl : undefined
   const deliveryControl = role === "acp" || role === "gateway" ? instance.deliveryControl : undefined
   if (scheduleControl || deliveryControl) env.ULTRAWORK_SCHEDULER_CONTROL = "stdin-v1"
-  const child = spawn(binaries[role], args, {
+  const child = spawn(binary, args, {
     cwd: instance.workspace, env, stdio: [scheduleControl || deliveryControl ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true,
   })
   const owned: OwnedChild = { role, brand: instance.context.identity.brandId, child, log: "", done: Promise.resolve(), exited: false }
@@ -454,13 +462,13 @@ interface ScheduleRun {
 }
 
 async function waitForSchedule(
-  instance: Instance, jobId: string, until: number, terminal: "completed" | "stopped" = "completed",
+  instance: Instance, jobId: string, until: number, terminal: "completed" | "stopped" = "completed", occurrences = 1,
 ): Promise<ScheduleRun> {
   while (Date.now() < until) {
     const { runs } = await request(instance, "acp", `/scheduling/history?jobId=${jobId}`) as { runs: ScheduleRun[] }
     const run = runs[0]
     if (run?.state === terminal) {
-      assert.equal(runs.length, 1, "One occurrence must have one ledger record")
+      assert.equal(runs.length, occurrences, "Each occurrence must have one ledger record")
       return run
     }
     assert(!run || ["queued", "starting", "submitted"].includes(run.state), `Schedule ended as ${run?.state}: ${run?.reason}`)
@@ -469,9 +477,25 @@ async function waitForSchedule(
   throw new Error("Scheduled run did not reach a proven terminal state")
 }
 
+async function replaceScheduler(instance: Instance, binary: string) {
+  const active = instance.children.filter((entry) => entry.role === "acp").at(-1)!
+  active.child.kill("SIGTERM")
+  await Promise.race([active.done, Bun.sleep(4000)])
+  assert(active.exited, "The owned ACP must close the isolated scheduler before another binary opens it")
+  instance.scheduleControl = randomBytes(32).toString("hex")
+  launch(instance, "acp", binary)
+  await healthy(instance, "acp")
+}
+
+function assertLedgerV11(instance: Instance) {
+  const db = new Database(join(instance.context.dataRoot, "scheduling", "schedules.sqlite"), { readonly: true })
+  try { assert.deepEqual(db.query("PRAGMA user_version").get(), { user_version: 11 }) }
+  finally { db.close() }
+}
+
 async function verifySchedules(instance: Instance, customServer: Instance) {
   assert.deepEqual(await request(instance, "acp", "/scheduling/status"), {
-    state: "ready", supportedModes: ["opencode", "external", "team"],
+    state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true,
   })
   const bareDelivery = await fetch(`http://127.0.0.1:${instance.ports.gateway}/channel/scheduled-delivery/targets`, {
     headers: { Authorization: authorization(instance) },
@@ -491,6 +515,28 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
   }
   const workspace = join(root, "schedule-workspace")
   mkdirSync(workspace)
+  let legacy: { id: string; version: number; definition: unknown; run: ScheduleRun } | undefined
+  if (rollbackBinary) {
+    await replaceScheduler(instance, rollbackBinary)
+    const status = await request(instance, "acp", "/scheduling/status")
+    assert.equal(status.state, "ready")
+    assert.equal(status.supportsCreationId, undefined, "The rollback fixture must be a pre-creation-ID binary")
+    const { id } = await request(instance, "acp", "/scheduling/jobs", "PUT", {
+      enabled: false,
+      definition: { title: "Legacy v0.3.16 draft", prompt: "probe:scheduled-trigger", workspace,
+        agentId: "opencode:default", mode: { kind: "single" }, model: "brand-probe/offline",
+        schedule: { kind: "daily", time: "08:00", timeZone: "UTC" } },
+    })
+    await request(instance, "acp", "/scheduling/run", "POST", { jobId: id, requestKey: "legacy-original" })
+    const run = await waitForSchedule(instance, id, Date.now() + 20_000)
+    const task = await request(instance, "acp", `/scheduling/job?jobId=${id}`)
+    legacy = { id, version: task.version, definition: task.definition, run }
+    assertLedgerV11(instance)
+    await replaceScheduler(instance, binaries.acp)
+    assert.deepEqual(await request(instance, "acp", `/scheduling/job?jobId=${id}`), task)
+    assert.deepEqual((await request(instance, "acp", `/scheduling/history?jobId=${id}`)).runs, [run])
+    pass("The candidate opened the exact v0.3.16 ledger with its existing definition and completed run intact")
+  }
   const due = Math.ceil((Date.now() + 9_000) / 60_000) * 60_000
   const date = new Date(due).toISOString()
   const definition = {
@@ -500,7 +546,18 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
     model: "brand-probe/offline",
     schedule: { kind: "once", date: date.slice(0, 10), time: date.slice(11, 16), timeZone: "UTC" },
   }
-  const automatic = await request(instance, "acp", "/scheduling/jobs", "PUT", { definition, enabled: true })
+  const creationId = randomUUID()
+  const create = () => request(instance, "acp", "/scheduling/jobs", "PUT", { definition, enabled: true, creationId })
+  const automatic = await create()
+  assert.deepEqual(automatic, {
+    state: "saved", id: creationId, version: 1, enabled: true, nextDue: due, autoPaused: false,
+    title: definition.title, timeZone: "UTC",
+  })
+  assert.deepEqual(await create(), automatic)
+  assert.deepEqual(await request(instance, "acp", `/scheduling/job?jobId=${creationId}&creation=1`), automatic)
+  assert.equal((await request(instance, "acp", "/scheduling/jobs")).jobs.length, legacy ? 2 : 1)
+  assert.deepEqual((await request(instance, "acp", `/scheduling/history?jobId=${creationId}`)).runs, [])
+  pass("Packaged scheduling returns the saved time and confirms the same job after retry, with no immediate run")
   const run = await waitForSchedule(instance, automatic.id, due + 20_000)
   assert.equal(run.scheduled_at, due)
   assert.equal(run.workspace, workspace)
@@ -652,13 +709,7 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
   assert(!managedSessions.some((entry: { id: string }) => entry.id === customRun.session_id))
   pass("Native ACP used the selected custom OpenCode endpoint and its own credentials without falling back locally")
 
-  const old = instance.children.filter((entry) => entry.role === "acp").at(-1)!
-  old.child.kill("SIGTERM")
-  await Promise.race([old.done, Bun.sleep(4000)])
-  assert(old.exited, "ACP did not stop during schedule restart test")
-  instance.scheduleControl = randomBytes(32).toString("hex")
-  launch(instance, "acp")
-  await healthy(instance, "acp")
+  await replaceScheduler(instance, binaries.acp)
   const replay = await request(instance, "acp", "/scheduling/run", "POST", {
     jobId: manual.id, requestKey: "fixture-custom",
   })
@@ -667,6 +718,29 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
   const restored = await request(customServer, "opencode", `/session/${customRun.session_id}/message${query}`)
   assert.equal(restored.filter((message: { info: { role: string } }) => message.info.role === "user").length, 1)
   pass("Native ACP restart retained the original completed run and did not submit a second turn")
+
+  if (legacy && rollbackBinary) {
+    writeFileSync(join(instance.context.configRoot, "opencode-profile.json"),
+      JSON.stringify({ schemaVersion: 1, profile: { kind: "managed" } }), { mode: 0o600 })
+    assertLedgerV11(instance)
+    await replaceScheduler(instance, rollbackBinary)
+    const candidateTask = await request(instance, "acp", `/scheduling/job?jobId=${automatic.id}`)
+    assert.equal(candidateTask.id, creationId)
+    assert.equal(candidateTask.definition.prompt, definition.prompt)
+    assert((await request(instance, "acp", `/scheduling/history?jobId=${automatic.id}`)).runs.some(
+      (entry: ScheduleRun) => entry.id === run.id && entry.state === "completed"))
+    assert.deepEqual((await request(instance, "acp", `/scheduling/history?jobId=${legacy.id}`)).runs, [legacy.run])
+    const edit = await request(instance, "acp", "/scheduling/jobs", "PUT", {
+      enabled: false, previous: { id: legacy.id, version: legacy.version },
+      definition: { ...(legacy.definition as object), title: "Edited by v0.3.16 after rollback" },
+    })
+    assert.deepEqual(edit, { id: legacy.id, version: legacy.version + 1 })
+    const queued = await request(instance, "acp", "/scheduling/run", "POST", { jobId: legacy.id, requestKey: "legacy-after-rollback" })
+    const rollbackRun = await waitForSchedule(instance, legacy.id, Date.now() + 20_000, "completed", 2)
+    assert.equal(rollbackRun.id, queued.run.id)
+    assertLedgerV11(instance)
+    pass("The exact v0.3.16 ACP reopened schema 11, read both generations of tasks/history, edited, and ran once")
+  }
 }
 
 try {

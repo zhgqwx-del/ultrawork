@@ -6,6 +6,19 @@ const now = Date.parse("2026-12-02T02:30:00Z")
 
 describe("parseScheduleSentence", () => {
   it.each([
+    ["每个工作日9点点，使用现有技能制作日报并发送到测试群", "使用现有技能制作日报并发送到测试群"],
+    ["每个工作日9点，使用现有技能制作日报并发送到测试群", "使用现有技能制作日报并发送到测试群"],
+    ["每個工作日９點點，使用現有技能製作日報並傳送到測試群", "使用現有技能製作日報並傳送到測試群"],
+    ["每个工作日9点点名签到", "点名签到"],
+    ["每个工作日9点，点名签到", "点名签到"],
+  ])("AC-SCHED-026: separates the workday clock from the instruction in %s", (input, prompt) => {
+    const zone = "Asia/Shanghai"
+    expect(parseScheduleSentence(input, zone, now)).toEqual({
+      prompt, schedule: { kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00", timeZone: zone },
+    })
+  })
+
+  it.each([
     ["每天早上8点提醒我喝水", "08:00", "提醒我喝水"],
     ["每天早上八點提醒我喝水", "08:00", "提醒我喝水"],
     ["每日下午三點半，檢查 ３ 份報告，並寫上備註。", "15:30", "檢查 ３ 份報告，並寫上備註。"],

@@ -88,3 +88,18 @@ flowchart LR
 - 两品牌、三平台同版本验收。共享聊天运行时的回归覆盖普通对话速度、权限、Team、IM 入站、模型免费试用与 sidecar 初始化。
 - T1 旧实验里的 SQLite 意图记录、OpenCode 原回合定位、真实断流和回执丢失脚本可作为故障基线。专用进程、纯文本限制和读取器不接入新的业务链路。
 - 上线前核对第三方 MCP/CLI 引擎自动执行的现行范围、工具版本、交互要求和消息发送回执。模拟工具验证防重并证实外部响应可见。宣称支持的真实平台和能力逐项取原生或实际产品证据。 [验收计划](test-plan.md)
+
+## 创建体验改进的技术设计
+
+### 第一批 共用解析、预览和手动设置
+
+- **时间与指令。** 聊天带入和新增页复用本地解析规则。保留展示用的原句，只在明确的分隔符前消费重复的中文时间单位，例如 `9点点，`。按原句的边界提取指令，保留 `9点点名签到` 中的动作。对 `时区用北京时间`、`现在先试跑一次`、`法定节假日除外` 等可能被旧解析器留在指令中的约束，标明待处理项。已保存的定义从账本读取。 [解析器](../../packages/client/desktop/src/lib/parse-schedule-sentence.ts) · [聊天意图](../../packages/client/desktop/src/lib/chat-schedule-intent.ts) · [AC-SCHED-026](spec.md#ac-sched-026)
+- **当前定义与预览。** 每个新增表单用结构化定义保存实际名称、指令和计划，原句作为该草稿的来源。区分自动生成和手动编辑的字段。已有手改名称继续显示，计划或指令发生冲突时显示对应项并按用户选择更新。预览按当前有效计划合并请求，丢弃旧计划的响应。失败或待校验时展示当前状态，启用采用当前定义的有效预览。首次运行和时区计算复用调度服务。 [表单](../../packages/client/desktop/src/components/scheduling/schedule-editor.tsx) · [AC-SCHED-027](spec.md#ac-sched-027)
+- **侧栏。** 颜色调整限定到展开态的「新建任务」按钮。定时入口继续依据 `aria-current` 样式，高亮当前会话仍由路由决定。 [侧栏](../../packages/client/desktop/src/components/layout/left-sidebar.tsx) · [AC-SCHED-028](spec.md#ac-sched-028)
+
+### 第二批 首页创建和保存契约
+
+1. **明确动作。** 将创建意图、可用的计划和可提交的设置分别判断。只有首页专用的「创建并启用」动作进入写入。明确请求存在缺项时就地提示或进入详情。普通聊天和已有会话保留各自的发送与预览入口。提交前与管理页共用原生就绪、工作区、受支持的 Agent／Team、模型和适用投递校验。结果投递只采用已验证目标。应用中的创建动作仍经现有主窗口私有控制链。 [首页](../../packages/client/desktop/src/pages/Home.tsx) · [保存入口](../../packages/client/desktop/src/pages/ScheduledTasks.tsx) · [原生控制](../../packages/client/desktop/src-tauri/src/scheduling_control.rs) · [AC-SCHED-029](spec.md#ac-sched-029)
+2. **确认与实际时刻。** 用户提交时冻结当前确认过的任务定义，包括 IANA 时区和解析出的绝对日期。服务端在保存时按自身时钟计算。一次性时刻已过期时保留草稿并要求改期。重复计划跨过预览时刻时，显示已保存的实际下次时间并提示变化。创建回执提供任务 ID、版本、保存后的计划状态和全局暂停信息，避免把详情读取失败误报为创建失败。全局暂停时可保存启用状态，待恢复后由调度服务计算未来时刻。创建路径仅登记未来计划，试跑和立即运行各自走手动运行入口。 [调度路由](../../packages/agent/acp-client/src/scheduling/schedule-routes.ts) · [AC-SCHED-030](spec.md#ac-sched-030)
+3. **新建防重。** 同一次确认生成一个稳定 UUID，复用现有 `jobs.id` 主键。原生请求在保存成功或可确认为失败前引用同一提交和定义。新建分支在同一事务内查询或插入，重试得到同一任务的当前状态。若该任务已被编辑、停用或软删除，重试返回对应结果，避免覆盖或复活。编辑沿用版本检查。用户另一次明确提交可申请新 UUID，即使内容相同。 [任务账本](../../packages/agent/acp-client/src/scheduling/schedule-store.ts) · [AC-SCHED-031](spec.md#ac-sched-031)
+4. **重启核对和兼容。** 提交前在品牌内记录待核对 UUID 及核对所需的最小状态，得到确定结果后清理。应用重开时通过原生控制链按 UUID 查询，区分可找到、已删除、未找到和暂时不可核对。恢复操作只查账本，原句和完整提交仍按草稿范围管理。`v0.3.16` 仅接受 `user_version` 不高于 11 的账本，按现有主键实现去重，保持账本格式和版本。发布中宿主、渲染端与调度 sidecar 成套验证。若连接的旧 sidecar 拒绝新参数，首页保留原句、提示不支持并提供管理页入口，禁止把同一次未知提交改成无 UUID 的写入。 [账本版本检查](../../packages/agent/acp-client/src/scheduling/schedule-store.ts#L126) · [草稿生命周期](../../packages/client/desktop/src/lib/draft-context.tsx#L12) · [跨版本验收](test-plan.md#创建体验改进的两批验收)

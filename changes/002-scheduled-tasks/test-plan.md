@@ -59,3 +59,42 @@ cargo test --manifest-path packages/client/desktop/src-tauri/Cargo.toml
 
 - 共享聊天、调度、权限和 Gateway 契约加入各自已有测试入口。原生写入权限和生命周期用 Rust 单测及安装包测试。
 - 复用 [双品牌真实 sidecar 验证](../../scripts/verify-brand-sidecars.ts)、[确定性模型](../../scripts/brand-model-fixture.ts)、[断流 E2E](../../packages/client/desktop/e2e/stream-gap-resync.e2e.ts)、[免费模型 E2E](../../packages/client/desktop/e2e/free-model-reliability.e2e.ts)、[旧回合探针](../../scripts/verify-scheduled-opencode.ts) 与 [原生关闭窗口测试](../../scripts/verify-close-to-background-macos.sh)。已有通过项作为共用基础证据。新验收须运行已完成接线的定时入口。
+
+## 创建体验改进的两批验收
+
+以下为后续变更的验收计划。以 `v0.3.16` 和隔离品牌数据记录对照，先确认回归用例能捕获已复现的差异。各批按实际候选 SHA、品牌、平台、时区和入口记录结果，执行证据写入 [verification.md](verification.md)。
+
+### 第一批　时间解析、新增页和侧栏
+
+| 场景 | 层级与通过标准 |
+| --- | --- |
+| [AC-SCHED-026](spec.md#ac-sched-026) | 解析单测与桌面入口集成。采用固定时钟和 `Asia/Shanghai`，分别输入「每个工作日9点点，使用现有技能……」和单个「点」的对照，通过首页两种现有入口及新增页比较结果。两句均产生周一至周五 `09:00`，名称和指令去除多余的「点，」，原句、实际正文及群名可核对。对照 `9点点名签到` 和 `9点，点名签到`，两句都保留完整的「点名签到」。 |
+| [AC-SCHED-027](spec.md#ac-sched-027) | 新增页和首页交接组件测试，配合隔离账本。空白新增从一句话开始，首页进入详情直接带入原句和工作区配置。输入后展示名称、实际指令、计划、时区和下次运行。对调两次预览响应到达顺序，随后输入模糊或无效内容，校验旧响应无法替换当前结果或触发启用。手改名称保留，原句与手改指令或计划冲突时仅确认冲突项。切换手动填写后以当前可见字段保存。预览、编辑未提交和取消均产生零任务、零运行。核对保存草稿、试跑、启用分别走各自的写入和运行路径。 |
+| [AC-SCHED-028](spec.md#ac-sched-028) | 原生窗口依次访问首页、定时任务、已有会话。鼠标移开后「新建任务」无常驻底色，定时任务或当前会话按路由高亮。检查浅色与深色、展开与折叠、悬停、Tab 焦点、键盘激活、图标提示及可访问名称。点击回首页可继续编辑原草稿。 |
+
+第一批独立交付门槛为 AC-SCHED-026 至 028 全部通过，并复验 AC-SCHED-001 的草稿交接、设置入口及普通会话入口。首页仍走表单预览，预览无任务写入。在 macOS、Windows、Linux 核对新增页和侧栏，包含主题、键盘焦点及窄窗口。
+
+### 第二批　首页一键创建与兼容
+
+| 场景 | 层级与通过标准 |
+| --- | --- |
+| [AC-SCHED-029](spec.md#ac-sched-029) | 首页组件与原生窗口。明确、可完整表达的一条计划显示摘要及「创建并启用」，一次显式激活后留在首页，详情入口可编辑同一份定义。输入框 Enter、输入法组字和软换行都不创建，按钮获得焦点后可用 Enter 或 Space 激活。缺时间、多时点、句尾指定时区、试跑或排除节假日、带不支持的附件、缺工作区及服务未就绪均留住原输入并提示具体原因，创建与普通 Agent 执行均为零。问句、引用、示例、否定和普通附件聊天走正常发送且零调度写入。已有会话进入草稿预览。保存期间输入的新草稿在回执后仍可见。 |
+| [AC-SCHED-030](spec.md#ac-sched-030) | 使用可控服务时钟及真实调度 API。对照点击前摘要、写入后任务记录及首页结果，核对已启用状态、时区、实际下一次运行、工作区、Agent／Team 和适用模型。跨午夜保留已经预览的绝对日期。跨过周期时点后显示服务端重算的未来时刻，一次性时刻过期时提示改期且零落库。全局暂停时可登记任务，回执和首页明确显示暂停，实际运行数为零。故障注入使创建成功后的详情读取失败，仍显示已创建并允许核对时间。启用不发起手动运行。用远期时刻核对当前零运行，再推进到期验证只有对应自动运行。钉钉群名作为指令传递，结构化投递仅保存用户明确选择的已验证目标，创建时外部发送数为零。 |
+| [AC-SCHED-031](spec.md#ac-sched-031) | 真实调度 API 与隔离 SQLite。对同一 UUID 并发提交，在已落库后切断响应，随后跨 sidecar 重启用同一 UUID 核对或重试，任务数始终为一。任务随后编辑、停用或软删除时，重复提交返回当前状态且无覆盖或复活。另一次明确提交相同内容可生成第二个 UUID。整应用重启只从本品牌的待核对 ID 查询状态，验证查询在服务就绪后执行、无自动重放和额外持久化的原句。旧 sidecar 拒绝新契约时，核对创建请求没有去掉 ID 后再发。 |
+| [AC-SCHED-031](spec.md#ac-sched-031) 升级与回退 | 关闭测试实例后复制含任务、版本和历史的 `v0.3.16` 品牌账本。使用第二批候选打开副本，核对可读、可编辑，既有定义和历史仍对应原记录，并完成一次防重创建。关闭候选后用 `v0.3.16` 打开同一副本，检查 `PRAGMA user_version` 仍为 11、调度正常就绪、既有及新建任务和历史可读。编辑一条测试任务并用确定性引擎执行一次，核对原有版本和运行契约。用另一个品牌副本核对待核对 ID 和任务彼此隔离。 |
+
+第二批交付门槛为 AC-SCHED-029 至 031 全部通过，并复跑第一批。在 macOS、Windows、Linux 的原生窗口核对首页创建、键盘与中文输入法、成功及失败状态和任务列表。每批运行三平台 CI，故障注入与回退使用隔离数据。验收以本批候选的实际结果为准。
+
+### 两批现有测试入口
+
+在 `packages/client/desktop` 运行渲染器定向回归，并将新增的首页用例纳入同一套件。
+
+```sh
+bun run test src/__tests__/lib/parse-schedule-sentence.test.ts src/__tests__/lib/chat-schedule-intent.test.ts src/__tests__/lib/use-chat-schedule.test.tsx src/__tests__/components/schedule-editor.test.tsx src/__tests__/pages/chat-schedule-draft.test.tsx src/__tests__/pages/scheduling-entries.test.tsx src/__tests__/pages/scheduling-close.test.tsx src/__tests__/pages/scheduling-route.test.tsx
+```
+
+在仓库根目录运行时间、SQLite 账本和调度服务相关回归。
+
+```sh
+bun test packages/agent/acp-client/src/__tests__/schedule-time.test.ts packages/agent/acp-client/src/__tests__/schedule-store.test.ts packages/agent/acp-client/src/__tests__/schedule-service.test.ts
+```

@@ -23,6 +23,7 @@ const workspace = z.string().max(4096).refine(isAbsolute).refine((value) => !val
 const save = z.strictObject({
   enabled: z.boolean(),
   previous: jobVersion.optional(),
+  creationId: z.uuid().optional(),
   definition: z.strictObject({
     title: z.string().trim().min(1).max(256),
     prompt: z.string().min(1).max(32_000).refine((value) => value.trim() !== ""),
@@ -90,6 +91,11 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
   app.get("/scheduling/job", (c) => {
     const id = z.uuid().safeParse(c.req.query("jobId"))
     if (!id.success) return c.json({ error: "invalid_request" }, 400)
+    const creation = c.req.query("creation")
+    if (creation !== undefined) {
+      if (creation !== "1") return c.json({ error: "invalid_request" }, 400)
+      return c.json(service.store.creationReceipt(id.data.toLowerCase()))
+    }
     return c.json(service.store.jobDetail(id.data))
   })
   app.post("/scheduling/preview", async (c) => {
@@ -105,9 +111,26 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
     const result = save.safeParse(await c.req.json().catch(() => null))
     if (!result.success) return c.json({ error: "invalid_request" }, 400)
     const { definition, enabled, previous } = result.data
+    const creationId = result.data.creationId?.toLowerCase()
+    if (creationId) {
+      if (previous || !enabled) return c.json({ error: "invalid_request" }, 400)
+      const existing = service.store.creationReceipt(creationId)
+      if (existing.state !== "missing") return c.json(existing)
+      const status = service.status()
+      if (status.state !== "ready") return c.json({ error: status.reason ?? "scheduler_unavailable" }, 503)
+    }
     if (!service.supports(definition)) return c.json({ error: "unsupported_task" }, 422)
-    if (definition.deliveryTargetId) await service.verifyDeliveryTarget(definition.deliveryTargetId)
-    const saved = service.save(definition, enabled, previous)
+    if (definition.deliveryTargetId) {
+      try {
+        await service.verifyDeliveryTarget(definition.deliveryTargetId)
+      } catch (error) {
+        // Another request can commit while delivery targets are being checked.
+        const existing = creationId && service.store.creationReceipt(creationId)
+        if (existing && existing.state !== "missing") return c.json(existing)
+        throw error
+      }
+    }
+    const saved = creationId ? service.create(creationId, definition) : service.save(definition, enabled, previous)
     service.wake()
     return c.json(saved)
   })

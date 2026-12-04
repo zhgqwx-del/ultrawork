@@ -26,6 +26,7 @@ vi.mock("@/lib/agent-context", () => {
   return { useAgents: () => value }
 })
 vi.mock("@/lib/use-api", () => ({ useApi: () => ({}) }))
+vi.mock("@/lib/config-context", () => ({ useConfig: () => ({ config: { apiBaseUrl: "auto" } }) }))
 vi.mock("@/lib/team-sessions-context", () => ({
   useTeamSessions: () => ({ addEntry: vi.fn() }),
 }))

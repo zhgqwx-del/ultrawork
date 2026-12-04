@@ -55,6 +55,8 @@ interface ChatInputProps {
   variant?: "home" | "reply"
   className?: string
   ctaLabel?: string
+  /** Home displays a separate schedule action after an explicit scheduling request. */
+  hideSendButton?: boolean
   leftSlot?: React.ReactNode
   /** Home variant: a control row rendered above the textarea (e.g. the mode
    *  switch) — keeps the bottom toolbar uncrowded and the card height stable
@@ -184,6 +186,7 @@ export function ChatInput({
   variant = "reply",
   className,
   ctaLabel = "Start Now",
+  hideSendButton = false,
   leftSlot,
   topSlot,
   commandsEnabled = true,
@@ -483,7 +486,7 @@ export function ChatInput({
               second line on very narrow windows instead of clipping or
               scrolling — the CTA stays a fixed, single-line button. */}
           {leftSlot}
-          <button
+          {!hideSendButton && <button
             type="button"
             onClick={handleSendClick}
             disabled={!canSend}
@@ -495,7 +498,7 @@ export function ChatInput({
             )}
           >
             {loading ? <Loader2 className="size-4 animate-spin" /> : ctaLabel}
-          </button>
+          </button>}
         </div>
       ) : (
         /* Reply variant: model selector + send button */
