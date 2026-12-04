@@ -1,11 +1,14 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { existsSync, readFileSync, readlinkSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs"
 import { basename, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { Database } from "bun:sqlite"
 import { scheduledCompletionBody, type ScheduledDesktopFixture, type ScheduledDesktopTask } from "./verify-scheduled-desktop-fixture"
 
 const observerPath = fileURLToPath(new URL("./verify-scheduled-linux-dbus.py", import.meta.url))
+const accessibilityPath = fileURLToPath(new URL("./verify-scheduled-linux-atspi.py", import.meta.url))
 
 function command(binary: string, args: string[]): string {
   const result = spawnSync(binary, args, { encoding: "utf8", timeout: 8_000 })
@@ -16,6 +19,10 @@ function command(binary: string, args: string[]): string {
 
 function desktopBus<T>(...args: string[]): T {
   return JSON.parse(command("/usr/bin/python3", ["-B", observerPath, ...args])) as T
+}
+
+function desktopAccessibility<T>(...args: string[]): T {
+  return JSON.parse(command("/usr/bin/python3", ["-B", accessibilityPath, ...args])) as T
 }
 
 async function waitFor<T>(label: string, timeout: number, observe: () => T | undefined): Promise<T> {
@@ -55,6 +62,69 @@ function isActiveWindow(window: string): boolean {
   return active !== undefined && Number(active) === Number(window)
 }
 
+async function verifyHomeSchedule(sandbox: string, pid: number, productName: string, window: string, seededId: string) {
+  const root = realpathSync(join(sandbox, "data"))
+  const ledgers = readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => join(root, entry.name, "scheduling", "schedules.sqlite"))
+    .filter(existsSync)
+  assert.equal(ledgers.length, 1, "Expected exactly one scheduling ledger in the isolated app data")
+  const [ledger] = ledgers
+  assert.equal(realpathSync(ledger), ledger, "The test ledger must remain inside the isolated app data directory")
+  const marker = `uw-home-${randomUUID()}`
+  const prompt = `summarize Linux verification ${marker}`
+  const request = `Create a scheduled task: tomorrow at 12:00, ${prompt}`
+
+  function snapshot() {
+    using db = new Database(ledger, { readonly: true })
+    assert(db.query("SELECT id FROM jobs WHERE id = ?").get(seededId), "The ledger must contain the fixture's seeded task")
+    return {
+      jobs: db.query<{ count: number }, []>("SELECT count(*) AS count FROM jobs").get()!.count,
+      matches: db.query<{ id: string; enabled: number; deleted: number; next_due: number | null; definition: string; runCount: number }, [string]>(`
+        SELECT id, enabled, deleted, next_due, definition, (SELECT count(*) FROM runs WHERE job_id = jobs.id) AS runCount
+        FROM jobs WHERE instr(definition, ?) > 0
+      `).all(marker),
+    }
+  }
+
+  function drive(operation: string) {
+    assert.equal(visibleWindow(pid, productName), window, "AT-SPI must target the original process's reopened X11 window")
+    assert(isActiveWindow(window), "The verified X11 window must be focused for native Home input")
+    const result = desktopAccessibility<{ operation: string; pid: number; window: string }>(operation, String(pid), productName, window, request)
+    assert.deepEqual(result, { operation, pid, window })
+    return true
+  }
+
+  await waitFor("the installed process's accessible Home field", 15_000, () => drive("ready"))
+  const before = snapshot()
+  assert.equal(before.matches.length, 0, "The new marker must be absent before native input")
+  drive("type")
+  await waitFor("the named enabled Home confirmation in the native window", 12_000, () => drive("preview"))
+  drive("enter")
+  await Bun.sleep(800)
+  await waitFor("the editable Home preview to remain after pressing Enter", 4_000, () => drive("preview"))
+  assert.deepEqual(snapshot(), before, "Native typing and Enter must cause no scheduled task writes")
+  console.log(`PASS ${productName}: native Home preview and Enter left the isolated ledger unchanged`)
+
+  drive("activate") // Submit through the exact named button only once, even if the receipt times out.
+  await waitFor("one enabled future Home task in the isolated ledger", 10_000, () => {
+    const state = snapshot()
+    assert.equal(state.matches.length, 1, "The explicit native confirmation must create exactly one matching task")
+    assert.equal(state.jobs, before.jobs + 1, "The explicit confirmation must add only one ledger row")
+    const [job] = state.matches
+    assert.equal(job.enabled, 1)
+    assert.equal(job.deleted, 0)
+    assert(job.next_due !== null && job.next_due > Date.now(), "The enabled task must have an upcoming time")
+    assert.equal(job.runCount, 0, "Creation must not start the new task immediately")
+    const definition = JSON.parse(job.definition)
+    assert.equal(definition.prompt, prompt, "The ledger must save the previewed instruction")
+    assert.equal(definition.schedule.kind, "once")
+    assert.equal(definition.schedule.time, "12:00")
+    return true
+  })
+  console.log(`PASS ${productName}: AT-SPI Create and enable wrote one enabled future task and no run`)
+}
+
 interface NativeReceipt {
   pid: number | null
   app: string
@@ -68,8 +138,10 @@ export async function createLinuxDesktopDriver(sandbox: string) {
   assert(process.platform === "linux" && process.env.DISPLAY && process.env.DBUS_SESSION_BUS_ADDRESS,
     "Linux desktop verification requires a private X11 and D-Bus session")
   const receipts = join(sandbox, "desktop-notifications.jsonl")
+  const verifyHome = process.env.ULTRAWORK_VERIFY_SCHEDULED_HOME === "1"
   const children: { child: ChildProcess; done: Promise<void>; label: string }[] = []
   let desktopLog = ""
+  let accessibilityPreviouslyEnabled: boolean | undefined
 
   function launch(label: string, binary: string, args: string[]) {
     const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] })
@@ -93,6 +165,11 @@ export async function createLinuxDesktopDriver(sandbox: string) {
       }
     }
     await Promise.race([Promise.all(children.map(({ done }) => done)), Bun.sleep(2_000)])
+    if (accessibilityPreviouslyEnabled !== undefined) {
+      const previous = accessibilityPreviouslyEnabled
+      accessibilityPreviouslyEnabled = undefined
+      desktopAccessibility("restore", String(previous))
+    }
   }
 
   try {
@@ -111,6 +188,7 @@ export async function createLinuxDesktopDriver(sandbox: string) {
     if ("daemon" in notificationDaemon) {
       console.log(`PASS Native notification service ${notificationDaemon.daemon.name} ${notificationDaemon.daemon.version} started`)
     }
+    if (verifyHome) accessibilityPreviouslyEnabled = desktopAccessibility<{ previousEnabled: boolean }>("initialize").previousEnabled
 
     return {
       async verify(pid: number, fixture: ScheduledDesktopFixture, armed: ScheduledDesktopTask, productName: string) {
@@ -187,6 +265,7 @@ export async function createLinuxDesktopDriver(sandbox: string) {
             failures.push(new Error(`Tray reopen: ${String(error)}`, { cause: error }))
           }
           if (failures.length) throw new AggregateError(failures, "Linux desktop acceptance did not complete")
+          if (verifyHome) await verifyHomeSchedule(sandbox, pid, productName, window, armed.id)
         } catch (error) {
           console.error(desktopLog)
           throw error

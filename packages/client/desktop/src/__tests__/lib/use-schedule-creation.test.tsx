@@ -20,6 +20,7 @@ afterEach(() => {
   cleanup()
   localStorage.clear()
   invoke.mockReset()
+  vi.unstubAllGlobals()
 })
 
 test("AC-SCHED-031: double activation and an unknown reply retry reuse the frozen creation ID", async () => {
@@ -54,6 +55,23 @@ test("AC-SCHED-031: double activation and an unknown reply retry reuse the froze
   expect(result.current.state).toEqual({ kind: "saved", receipt: saved(id) })
   expect(onSaved).toHaveBeenCalledExactlyOnceWith(source)
   expect(localStorage.length).toBe(0)
+})
+
+test("AC-SCHED-031: older WebViews can freeze a definition and create a v4 task ID", async () => {
+  vi.stubGlobal("structuredClone", undefined)
+  vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) })
+  invoke.mockImplementation(async (command, { operation, payload } = {}) => {
+    if (command === "check_directory_exists") return true
+    if (operation === "save") {
+      expect(payload.creationId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+      expect(payload.definition).toEqual(definition)
+      return saved(payload.creationId)
+    }
+    throw new Error(`Unexpected command ${command}/${operation}`)
+  })
+  const { result } = renderHook(() => useScheduleCreation(vi.fn(), "auto"))
+  await act(async () => result.current.submit(definition, source))
+  expect(result.current.state.kind).toBe("saved")
 })
 
 test("AC-SCHED-031: reopened Home checks a pending ID without writing or restoring the original prompt", async () => {

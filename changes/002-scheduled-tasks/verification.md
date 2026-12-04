@@ -522,3 +522,4 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 - `bun run --bun vitest run --maxWorkers=2 --testTimeout=15000`，127 个文件、1231 项通过。首次全量发现 13 项旧首页测试夹具缺少新增的 `ConfigProvider`，并有一组断言仍期待首页发送自动跳转。调整夹具与已确认的首页路由后，草稿和设置交接两组 18 项通过，随后全量复测通过。
 - `bun run --bun turbo run typecheck`，9 个包通过。调度服务、账本、列表和时间定向回归共 33 项通过。Rust `scheduling_control::tests` 在允许本机隔离回环监听的环境下 8 项通过。繁体字典和文档检查通过。
 - 真实 Vite/React、OpenCode 和隔离调度账本的浏览器验证分别运行 Chrome 与 WebKit。验证首页输入框按 Enter 时零写入，按专用按钮后登记一个启用计划且零运行；成功链接打开同一任务。浏览器环境的 Tauri IPC 由测试桥接。
+- 核查最低 WebView 兼容时，模拟没有 `structuredClone` 与 `crypto.randomUUID` 的环境，旧实现失败。改用与 IPC 一致的 JSON 快照及 Web Crypto UUID 回退后，回执与首页定向共 21 项通过。此前的浏览器、打包和 CI 记录继续按各自受测提交区分。 [WebKit API 版本说明](https://webkit.org/blog/12445/new-webkit-features-in-safari-15-4/)

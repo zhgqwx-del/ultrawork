@@ -266,7 +266,10 @@ async function probeInstalledHost(executable: string, variant: string) {
     })
     console.log(`PASS ${variant}: installed ${identity.productName} launched all four sidecars and the scheduler`)
     if (fixture && task && desktop) await desktop.verify(pid, fixture, task, identity.productName)
-    if (fixture && task && windows) await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier)
+    if (fixture && task && windows) {
+      const databasePath = path.join(env.XDG_DATA_HOME!, identity.namespace, "scheduling", "schedules.sqlite")
+      await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier, databasePath)
+    }
     if (windows) run("taskkill.exe", ["/PID", String(pid), "/T", "/F"])
     else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
     await waitFor(`${variant} host and sidecar cleanup`, 15_000, () => {
