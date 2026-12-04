@@ -34,7 +34,7 @@ on:
       windows_installer_format:
         description: Windows installer format for a verification-only run
         type: choice
-        options: [all, msi]
+        options: [all, msi, nsis-offline]
         default: all
       windows_verification_runner:
         description: Windows runner image for a verification-only run

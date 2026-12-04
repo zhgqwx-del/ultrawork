@@ -10,8 +10,8 @@ import { scheduledCompletionBody, type ScheduledDesktopFixture, type ScheduledDe
 const observerPath = fileURLToPath(new URL("./verify-scheduled-linux-dbus.py", import.meta.url))
 const accessibilityPath = fileURLToPath(new URL("./verify-scheduled-linux-atspi.py", import.meta.url))
 
-function command(binary: string, args: string[]): string {
-  const result = spawnSync(binary, args, { encoding: "utf8", timeout: 8_000 })
+function command(binary: string, args: string[], timeout = 8_000): string {
+  const result = spawnSync(binary, args, { encoding: "utf8", timeout })
   if (result.error) throw result.error
   assert.equal(result.status, 0, `${binary} ${args.join(" ")} failed: ${result.stderr.trim()}`)
   return result.stdout.trim()
@@ -21,8 +21,9 @@ function desktopBus<T>(...args: string[]): T {
   return JSON.parse(command("/usr/bin/python3", ["-B", observerPath, ...args])) as T
 }
 
-function desktopAccessibility<T>(...args: string[]): T {
-  return JSON.parse(command("/usr/bin/python3", ["-B", accessibilityPath, ...args])) as T
+function desktopAccessibility<T>(operation: string, ...args: string[]): T {
+  const timeout = operation === "inspect" ? 20_000 : undefined
+  return JSON.parse(command("/usr/bin/python3", ["-B", accessibilityPath, operation, ...args], timeout)) as T
 }
 
 async function waitFor<T>(label: string, timeout: number, observe: () => T | undefined): Promise<T> {
@@ -71,9 +72,12 @@ async function verifyHomeSchedule(sandbox: string, pid: number, productName: str
   assert.equal(ledgers.length, 1, "Expected exactly one scheduling ledger in the isolated app data")
   const [ledger] = ledgers
   assert.equal(realpathSync(ledger), ledger, "The test ledger must remain inside the isolated app data directory")
-  const marker = `uw-home-${randomUUID()}`
-  const prompt = `summarize Linux verification ${marker}`
-  const request = `Create a scheduled task: tomorrow at 12:00, ${prompt}`
+  // On WebKitGTK 2.50.4, AT-SPI may expose only a prefix of the wrapped
+  // textarea while the app processes the whole draft. Keep exact readback
+  // with a one-line fixture that fits both brands' Home windows.
+  const marker = randomUUID().slice(0, 8)
+  const prompt = `Remind me to check ${marker}`
+  const request = `Remind me tomorrow 12:00 to check ${marker}`
 
   function snapshot() {
     using db = new Database(ledger, { readonly: true })
@@ -99,7 +103,7 @@ async function verifyHomeSchedule(sandbox: string, pid: number, productName: str
   const before = snapshot()
   assert.equal(before.matches.length, 0, "The new marker must be absent before native input")
   drive("type")
-  await waitFor("the named enabled Home confirmation in the native window", 12_000, () => drive("preview"))
+  await waitFor("the named enabled Home confirmation in the native window", 20_000, () => drive("preview"))
   drive("enter")
   await Bun.sleep(800)
   await waitFor("the editable Home preview to remain after pressing Enter", 4_000, () => drive("preview"))

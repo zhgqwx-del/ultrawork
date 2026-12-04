@@ -326,7 +326,7 @@ async function linuxInstall() {
 
 async function windowsInstall() {
   const format = process.env.ULTRAWORK_VERIFY_WINDOWS_FORMAT || "all"
-  assert(format === "all" || format === "msi" || format === "nsis", "Expected all, msi or nsis for Windows installer verification")
+  assert(["all", "msi", "nsis", "nsis-offline"].includes(format), "Unknown Windows installer verification format")
   const local = process.env.LOCALAPPDATA
   const global = process.env.ProgramW6432 ?? process.env.ProgramFiles
   assert(local && global, "Windows installer destinations are required")
@@ -344,8 +344,7 @@ async function windowsInstall() {
     ["NSIS-offline", /-offline-setup\.exe$/],
     ["MSI", /\.msi$/],
   ] as const) {
-    if (format === "msi" && variant !== "MSI") continue
-    if (format === "nsis" && variant !== "NSIS") continue
+    if (format !== "all" && format !== variant.toLowerCase()) continue
     const msi = variant === "MSI"
     if (msi) {
       mkdirSync(diagnostics, { recursive: true })
