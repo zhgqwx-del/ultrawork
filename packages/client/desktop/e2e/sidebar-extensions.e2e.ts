@@ -272,7 +272,15 @@ try {
     created?.enabled === true && created.nextDue !== null && createdDefinition?.prompt === originalBody &&
     weekly?.kind === "weekly" && weekly.time === "09:00" && weekly.timeZone === "Asia/Shanghai" &&
     weekly.days.join(",") === "1,2,3,4,5", "one enabled schedule with the previewed time and instruction") && allPass
-  await scheduled.click()
+  await page.getByRole("link", { name: "View task", exact: true }).click()
+  const linkedTask = page.getByRole("form", { name: "Edit task" })
+  const linkedName = linkedTask.getByRole("textbox", { name: /Task name/ })
+  await linkedName.waitFor()
+  allPass = check("AC-SCHED-029: View task opens the saved schedule",
+    new URL(page.url()).pathname === SCHEDULED_TASKS_PATH && await linkedName.inputValue() === originalBody &&
+    await linkedTask.getByRole("textbox", { name: /Instructions/ }).inputValue() === originalBody,
+    "saved name and instruction in the editor") && allPass
+  await linkedTask.getByRole("button", { name: "Cancel", exact: true }).click()
   await page.getByRole("button", { name: "Create task", exact: true }).click()
   await poll("blank editor focuses the sentence", () => sentence.evaluate((input) => input === document.activeElement), 5000)
   await sentence.fill("每天早上8点提醒我喝水")
