@@ -523,3 +523,10 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 - `bun run --bun turbo run typecheck`，9 个包通过。调度服务、账本、列表和时间定向回归共 33 项通过。Rust `scheduling_control::tests` 在允许本机隔离回环监听的环境下 8 项通过。繁体字典和文档检查通过。
 - 真实 Vite/React、OpenCode 和隔离调度账本的浏览器验证分别运行 Chrome 与 WebKit。验证首页输入框按 Enter 时零写入，按专用按钮后登记一个启用计划且零运行；成功链接打开同一任务。浏览器环境的 Tauri IPC 由测试桥接。
 - 核查最低 WebView 兼容时，模拟没有 `structuredClone` 与 `crypto.randomUUID` 的环境，旧实现失败。改用与 IPC 一致的 JSON 快照及 Web Crypto UUID 回退后，回执与首页定向共 21 项通过。此前的浏览器、打包和 CI 记录继续按各自受测提交区分。 [WebKit API 版本说明](https://webkit.org/blog/12445/new-webkit-features-in-safari-15-4/)
+
+### WebView 兼容修复候选
+
+候选源码 `fc8576b9f6948195a5e09f40d18a75edb8081d20`。桌面全量 127 个文件、1232 项通过，9 个包类型检查通过。Chrome 和 WebKit 各通过 38 项浏览器检查。静态检查覆盖原生验证脚本，发布工作流契约 9 项通过。GitHub 两次验证都以同一提交为源。 [草稿 PR #39](https://github.com/zhgqwx-del/ultrawork/pull/39) · [三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47281212738) · [两品牌安装包构建](https://github.com/zhgqwx-del/ultrawork/actions/runs/47281247815)
+
+- 联合补验用「每天9点提醒我喝水，下午5点提醒我写纪要」在首页复现普通聊天分流。保留首句明确的提醒意图后，显示多时点提示，按 Enter 不会创建计划或发送消息；调度意图和首页定向复测 94 项通过。
+- 首页创建补验复现了在校验或写入期间离开而丢失回执、同一 WebView 回读成功后遗留原草稿、以及重试被拒绝后失去待核对 ID。分别增加回归。返回首页可查看当次结果，已确认保存时仅清除仍匹配的原草稿，拒绝重试时保留 ID 直到权威查询完成。首页与回执定向 27 项通过。完整应用重开从品牌内的 UUID 恢复，只查询。

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useRef, useState } from "react"
 import { APP_BRAND } from "./brand"
 import { isNativeDesktop } from "./desktop-runtime"
 import { schedulingClient, type ScheduleCreationReceipt, type TaskDefinition } from "./scheduling-client"
@@ -14,8 +14,9 @@ const rejectedBeforeWrite = new Set(["invalid_request", "invalid_schedule", "wor
   "team_unavailable", "delivery_target_invalid", "forbidden"])
 // Only the UUID survives a WebView restart. The in-memory attempt also survives navigation.
 let attemptInView: Attempt | undefined
-let activeWrite: { id: string; promise: Promise<ScheduleCreationReceipt> } | undefined
-let preparing = false
+let activeOperation: "submitting" | "checking" | undefined
+const views = new Set<(result: CreationState) => void>()
+let unobservedResult: CreationState | undefined
 
 function createTaskId(): string {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID()
@@ -45,39 +46,30 @@ function clearPending(id: string) {
 
 export function useScheduleCreation(onSaved: (sourceText: string) => void, apiBaseUrl: string) {
   const [state, setState] = useState<CreationState>({ kind: "idle" })
-  const busy = useRef(false)
   const onSavedRef = useRef(onSaved)
   onSavedRef.current = onSaved
 
-  const finish = useCallback((receipt: ScheduleCreationReceipt, sourceText?: string) => {
-    if (receipt.state === "missing" && attemptInView?.id === receipt.id) {
-      setState({ kind: "unknown" })
-      return
+  const finish = useCallback((receipt: ScheduleCreationReceipt): CreationState => {
+    const attempt = attemptInView?.id === receipt.id ? attemptInView : undefined
+    if (receipt.state === "missing" && attempt) {
+      return { kind: "unknown" }
     }
     clearPending(receipt.id)
     if (receipt.state === "saved") {
-      setState({ kind: "saved", receipt })
-      if (sourceText !== undefined) onSavedRef.current(sourceText)
-    } else {
-      setState({ kind: receipt.state })
+      if (attempt) onSavedRef.current(attempt.sourceText)
+      return { kind: "saved", receipt }
     }
+    return { kind: receipt.state }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isNativeDesktop()) return
-    const id = pendingId()
-    if (!id) return
+    views.add(setState)
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
     async function check(id: string) {
       setState({ kind: "checking" })
       try {
-        const pending = activeWrite?.id === id ? activeWrite.promise : undefined
-        if (pending) {
-          const receipt = await pending
-          if (!disposed) finish(receipt)
-          return
-        }
         const status = await schedulingClient.status()
         if (disposed) return
         if (status.state === "starting") {
@@ -89,77 +81,93 @@ export function useScheduleCreation(onSaved: (sourceText: string) => void, apiBa
           return
         }
         const receipt = await schedulingClient.creation(id)
-        if (!disposed) finish(receipt)
+        if (!disposed) setState(finish(receipt))
       } catch {
         if (!disposed) setState({ kind: "unknown" })
       }
     }
-    void check(id)
-    return () => { disposed = true; clearTimeout(timer) }
+    if (activeOperation) {
+      // Workspace validation can still be running before there is a UUID to look up.
+      setState({ kind: activeOperation })
+    } else if (unobservedResult) {
+      setState(unobservedResult)
+      unobservedResult = undefined
+    } else {
+      const id = pendingId()
+      if (id) void check(id)
+    }
+    return () => {
+      views.delete(setState)
+      disposed = true
+      clearTimeout(timer)
+    }
   }, [finish])
 
-  async function write(attempt: Attempt) {
-    setState({ kind: "submitting" })
+  async function run(kind: "submitting" | "checking", operation: () => Promise<CreationState>) {
+    activeOperation = kind
+    for (const show of views) show({ kind })
+    let result: CreationState
     try {
-      const promise = schedulingClient.create(attempt.definition, attempt.id)
-      activeWrite = { id: attempt.id, promise }
-      finish(await promise, attempt.sourceText)
+      result = await operation()
+    } catch {
+      result = { kind: "unknown" }
+    } finally {
+      activeOperation = undefined
+    }
+    // A terminal result that arrives while Home is absent is shown on its next visit.
+    // Unknown results retain their UUID and use the normal recovery lookup instead.
+    if (views.size === 0 && result.kind !== "unknown") unobservedResult = result
+    for (const show of views) show(result)
+  }
+
+  async function reconcile(id: string): Promise<CreationState> {
+    const status = await schedulingClient.status()
+    return status.state === "ready" && status.supportsCreationId
+      ? finish(await schedulingClient.creation(id))
+      : { kind: "unknown" }
+  }
+
+  async function write(attempt: Attempt, retrying: boolean): Promise<CreationState> {
+    try {
+      return finish(await schedulingClient.create(attempt.definition, attempt.id))
     } catch (error) {
+      // A rejection of a retry cannot resolve what happened to the original write.
+      if (retrying) return reconcile(attempt.id)
       if (typeof error === "string" && rejectedBeforeWrite.has(error)) {
         clearPending(attempt.id)
-        setState({ kind: "failed", reason: error })
-      } else {
-        setState({ kind: "unknown" })
+        return { kind: "failed", reason: error }
       }
-    } finally {
-      if (activeWrite?.id === attempt.id) activeWrite = undefined
+      return { kind: "unknown" }
     }
   }
 
   async function submit(definition: TaskDefinition, sourceText: string) {
-    if (!isNativeDesktop() || busy.current || preparing || pendingId()) return
-    busy.current = true
-    preparing = true
-    setState({ kind: "submitting" })
-    try {
-      // The task definition is sent as JSON over IPC. Freeze that same payload before awaiting validation.
-      const snapshot = JSON.parse(JSON.stringify(definition)) as TaskDefinition
-      await validateScheduleWorkspace(snapshot, apiBaseUrl)
-      const attempt = { id: createTaskId(), definition: snapshot, sourceText }
-      localStorage.setItem(key, attempt.id)
-      attemptInView = attempt
-      preparing = false
-      await write(attempt)
-    } catch (error) {
-      setState({ kind: "failed", reason: typeof error === "string" ? error : "storage_unavailable" })
-    } finally {
-      preparing = false
-      busy.current = false
-    }
+    if (!isNativeDesktop() || activeOperation || pendingId()) return
+    await run("submitting", async () => {
+      try {
+        // The task definition is sent as JSON over IPC. Freeze it before awaiting validation.
+        const snapshot = JSON.parse(JSON.stringify(definition)) as TaskDefinition
+        await validateScheduleWorkspace(snapshot, apiBaseUrl)
+        const attempt = { id: createTaskId(), definition: snapshot, sourceText }
+        localStorage.setItem(key, attempt.id)
+        attemptInView = attempt
+        return write(attempt, false)
+      } catch (error) {
+        return { kind: "failed", reason: typeof error === "string" ? error : "storage_unavailable" }
+      }
+    })
   }
 
   async function retry() {
     const id = pendingId()
-    if (!id || busy.current || activeWrite) return
-    busy.current = true
-    try {
-      if (attemptInView?.id === id) {
-        await write(attemptInView)
-      } else {
-        setState({ kind: "checking" })
-        const status = await schedulingClient.status()
-        if (status.state === "ready" && status.supportsCreationId) finish(await schedulingClient.creation(id))
-        else setState({ kind: "unknown" })
-      }
-    } catch {
-      setState({ kind: "unknown" })
-    } finally {
-      busy.current = false
-    }
+    if (!id || activeOperation) return
+    const attempt = attemptInView
+    if (attempt?.id === id) await run("submitting", () => write(attempt, true))
+    else await run("checking", () => reconcile(id))
   }
 
   function dismiss() {
-    if (!pendingId() && !busy.current) setState({ kind: "idle" })
+    if (!pendingId() && !activeOperation) setState({ kind: "idle" })
   }
 
   return { state, submit, retry, dismiss }

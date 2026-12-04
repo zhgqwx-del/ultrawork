@@ -68,6 +68,14 @@ export function analyzeHomeSchedule(text: string, timeZone: string, now?: number
   }
   const intent = text.length <= 32_000 && parseChatScheduleIntent(text, timeZone, now)
   if (intent && intent.openOnSend) return { kind: "explicit", draft: parseScheduleDraft(text, timeZone, now) }
+  if (!intent && text.length <= 32_000) {
+    // A complete reminder in the first clause still expresses creation intent when a later clock requires clarification.
+    const firstClause = sentence.split(/[,，、;；。]|\s+(?:and|then)\s+|然后|然後/i, 1)[0]
+    if (firstClause !== sentence && parseChatScheduleIntent(firstClause, timeZone, now)?.openOnSend) {
+      const draft = parseScheduleDraft(text, timeZone, now)
+      if (!draft.ok && draft.reason === "multipleTimes") return { kind: "explicit", draft }
+    }
+  }
   return { kind: intent ? "suggestion" : "chat" }
 }
 

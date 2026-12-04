@@ -104,6 +104,7 @@ test("AC-SCHED-029: only the dedicated keyboard-activated Home action creates a 
 test.each([
   ["创建定时任务：每天制作日报", "schedule.quickFill.time"],
   ["创建定时任务：每天9点发送日报，17点半", "schedule.quickFill.multipleTimes"],
+  ["每天9点提醒我喝水，下午5点提醒我写纪要", "schedule.quickFill.multipleTimes"],
   ["创建定时任务：每天9点发送日报。时区用北京时间。", "schedule.quickFill.timeZone"],
   ["创建定时任务：每天9点发送日报。现在先试跑一次。", "schedule.quickFill.trial"],
   ["创建定时任务：每个工作日9点发送日报，法定节假日除外。", "schedule.quickFill.holiday"],

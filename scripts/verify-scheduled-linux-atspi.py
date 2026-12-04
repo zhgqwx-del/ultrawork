@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive the installed application's Home form in a private Linux test session."""
 
+import ctypes
 import json
 import os
 import re
@@ -123,6 +124,50 @@ def focus_for_keyboard(node, window):
     require_active_window(window)
 
 
+def send_return(window):
+    # Jammy's AT-SPI can report success even when its key synthesis call fails.
+    # XTEST plus a keymap round trip verifies both events at the X server.
+    x11 = ctypes.CDLL("libX11.so.6")
+    xtst = ctypes.CDLL("libXtst.so.6")
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte)]
+    xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("Could not connect to the private X11 desktop")
+    try:
+        keycode = x11.XKeysymToKeycode(display, RETURN_KEYSYM)
+        if not keycode:
+            raise RuntimeError("The private X11 keymap does not define Return")
+        keymap = (ctypes.c_ubyte * 32)()
+        byte, bit = divmod(keycode, 8)
+
+        def return_is_down():
+            x11.XQueryKeymap(display, keymap)
+            return bool(keymap[byte] & (1 << bit))
+
+        if return_is_down():
+            raise RuntimeError("Return was already held before the Home check")
+        require_active_window(window)
+        if not xtst.XTestFakeKeyEvent(display, keycode, True, 0):
+            raise RuntimeError("XTEST refused to press Return")
+        try:
+            if not return_is_down():
+                raise RuntimeError("The X server did not register Return being pressed")
+        finally:
+            if not xtst.XTestFakeKeyEvent(display, keycode, False, 0):
+                raise RuntimeError("XTEST refused to release Return")
+        if return_is_down():
+            raise RuntimeError("The X server did not register Return being released")
+    finally:
+        x11.XCloseDisplay(display)
+
+
 def main():
     assert os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.environ.get("DISPLAY") and os.environ.get("DBUS_SESSION_BUS_ADDRESS")
@@ -164,8 +209,7 @@ def main():
             raise RuntimeError(f"{CREATE!r} is not enabled")
         if operation == "enter":
             focus_for_keyboard(node, window)
-            if not Atspi.generate_keyboard_event(RETURN_KEYSYM, "", Atspi.KeySynthType.SYM):
-                raise RuntimeError("The native Enter key event was rejected")
+            send_return(window)
         elif operation == "activate":
             action = button.get_action_iface()
             choices = [] if action is None else [index for index in range(action.get_n_actions())
