@@ -265,7 +265,19 @@ export async function createLinuxDesktopDriver(sandbox: string) {
             failures.push(new Error(`Tray reopen: ${String(error)}`, { cause: error }))
           }
           if (failures.length) throw new AggregateError(failures, "Linux desktop acceptance did not complete")
-          if (verifyHome) await verifyHomeSchedule(sandbox, pid, productName, window, armed.id)
+          if (verifyHome) {
+            try {
+              await verifyHomeSchedule(sandbox, pid, productName, window, armed.id)
+            } catch (error) {
+              try {
+                const tree = desktopAccessibility("inspect", String(pid), productName, window, "")
+                console.error(`AT-SPI descendants of the reopened ${productName} window: ${JSON.stringify(tree)}`)
+              } catch (inspectionError) {
+                console.error(`Could not inspect the reopened ${productName} window's AT-SPI tree: ${inspectionError}`)
+              }
+              throw error
+            }
+          }
         } catch (error) {
           console.error(desktopLog)
           throw error

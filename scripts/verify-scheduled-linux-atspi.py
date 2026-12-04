@@ -62,6 +62,41 @@ def scoped_nodes(pid, title):
     return nodes
 
 
+def describe_tree(nodes):
+    entries = []
+    informative_roles = (
+        Atspi.Role.DOCUMENT_WEB, Atspi.Role.DOCUMENT_TEXT, Atspi.Role.ALERT,
+        Atspi.Role.HEADING, Atspi.Role.ENTRY, Atspi.Role.TEXT, Atspi.Role.PARAGRAPH,
+        Atspi.Role.STATIC, Atspi.Role.PUSH_BUTTON, Atspi.Role.STATUS_BAR,
+    )
+    for index, node in enumerate(nodes):
+        try:
+            role = node.get_role()
+            if index >= 12 and role not in informative_roles:
+                continue
+            label = {
+                "role": node.get_role_name(), "pid": node.get_process_id(), "name": node.get_name()[:140],
+                "children": node.get_child_count(),
+                "showing": states(node, Atspi.StateType.SHOWING),
+                "enabled": states(node, Atspi.StateType.ENABLED),
+                "editable": states(node, Atspi.StateType.EDITABLE),
+            }
+            attrs = node.get_attributes() or {}
+            for key in ("tag", "placeholder-text"):
+                if attrs.get(key):
+                    label[key] = attrs[key][:140]
+            if role in (Atspi.Role.HEADING, Atspi.Role.PARAGRAPH, Atspi.Role.STATIC, Atspi.Role.STATUS_BAR):
+                text = node.get_text_iface()
+                if text is not None:
+                    label["text"] = text.get_text(0, min(text.get_character_count(), 140))
+            entries.append(label)
+        except GLib.Error as error:
+            entries.append({"index": index, "error": str(error)[:140]})
+        if len(entries) >= 52:
+            break
+    return {"descendants": len(nodes), "entries": entries}
+
+
 def has_exact_text(node, label):
     if node.get_name() == label:
         return True
@@ -190,6 +225,9 @@ def main():
     pid, title, window, request = args
     require_active_window(window)
     nodes = scoped_nodes(int(pid), title)
+    if operation == "inspect":
+        print(json.dumps(describe_tree(nodes), ensure_ascii=False))
+        return
     if operation == "ready":
         if value(editor(nodes)):
             raise RuntimeError("The verified Home field must initially be empty")
