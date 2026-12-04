@@ -69,12 +69,14 @@ def describe_tree(nodes):
             role = node.get_role()
             label = {
                 "role": node.get_role_name(), "roleId": int(role),
-                "pid": node.get_process_id(), "name": node.get_name()[:140],
+                "name": node.get_name()[:140],
                 "children": node.get_child_count(),
                 "showing": states(node, Atspi.StateType.SHOWING),
                 "enabled": states(node, Atspi.StateType.ENABLED),
                 "editable": states(node, Atspi.StateType.EDITABLE),
             }
+            if index < 5:
+                label["pid"] = node.get_process_id()
             attrs = node.get_attributes() or {}
             for key in ("tag", "placeholder-text"):
                 if attrs.get(key):
@@ -220,16 +222,20 @@ def main():
         if value(editor(nodes)):
             raise RuntimeError("The verified Home field must initially be empty")
     elif operation == "type":
+        if re.fullmatch(r"[a-zA-Z0-9 ,:-]{1,200}", request) is None:
+            raise RuntimeError("Expected an inert ASCII scheduling fixture request")
         node = editor(nodes)
         if value(node):
             raise RuntimeError("Refusing to edit a nonempty Home field")
         focus_for_keyboard(node, window)
-        if not Atspi.generate_keyboard_event(0, request, Atspi.KeySynthType.STRING):
-            raise RuntimeError("The native typing event was rejected")
+        # Without --window, xdotool uses XTEST for the already focused widget.
+        # AT-SPI's STRING synthesis can report success without delivering text.
+        subprocess.run(["xdotool", "type", "--clearmodifiers", "--", request], check=True, timeout=6)
     elif operation in ("preview", "enter", "activate"):
         node = editor(nodes)
-        if value(node) != request:
-            raise RuntimeError("The verified Home field does not contain the exact fixture request")
+        actual = value(node)
+        if actual != request:
+            raise RuntimeError(f"Home text differed from the fixture ({len(actual)}/{len(request)} characters): {actual[:200]!r}")
         button = create_button(nodes)
         if not states(button, Atspi.StateType.ENABLED, Atspi.StateType.SENSITIVE):
             raise RuntimeError(f"{CREATE!r} is not enabled")
