@@ -27,6 +27,7 @@ vi.mock("@/lib/agent-context", () => {
 vi.mock("@/lib/use-api", () => ({ useApi: () => ({}) }))
 vi.mock("@/lib/team-sessions-context", () => ({ useTeamSessions: () => ({ addEntry: vi.fn() }) }))
 vi.mock("@/lib/workspace-context", () => ({ useWorkspace: () => ({ workspacePath: "/ws" }) }))
+vi.mock("@/lib/config-context", () => ({ useConfig: () => ({ config: { apiBaseUrl: "auto" } }) }))
 vi.mock("@/lib/i18n-context", () => ({ useI18n: () => ({ t: (k: string) => k, language: "en" }) }))
 vi.mock("@/components/layout/top-bar", () => ({ TopBar: () => null }))
 vi.mock("@/lib/use-screenshot", () => { const s = {}; return { useScreenshot: () => s } })

@@ -130,6 +130,8 @@ jobs:
           src/__tests__/lib/chat-schedule-intent.test.ts
           src/__tests__/lib/use-chat-schedule.test.tsx
           src/__tests__/lib/use-schedule-creation.test.tsx
+          src/__tests__/lib/composer-draft.test.tsx
+          src/__tests__/lib/composer-draft-handoff.test.tsx
           src/__tests__/pages/chat-schedule-draft.test.tsx
           src/__tests__/pages/home-schedule-creation.test.tsx
           src/__tests__/pages/scheduling-entries.test.tsx

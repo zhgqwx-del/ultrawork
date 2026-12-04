@@ -19,8 +19,8 @@ import type { Attachment } from "@/lib/attachments"
 // ---------------------------------------------------------------------------------
 const createSession = vi.fn(async () => ({ id: "new-session", directory: "/ws" }))
 const promptSpy = vi.fn(async () => {})
-const { observeScheduleSource, openScheduleOnSend, openScheduleSuggestion, maybeOfferFreeTrial } = vi.hoisted(() => ({
-  observeScheduleSource: vi.fn(), openScheduleOnSend: vi.fn(), openScheduleSuggestion: vi.fn(),
+const { observeScheduleSource, openScheduleSuggestion, maybeOfferFreeTrial } = vi.hoisted(() => ({
+  observeScheduleSource: vi.fn(), openScheduleSuggestion: vi.fn(),
   maybeOfferFreeTrial: vi.fn(async () => false),
 }))
 let agents: { id: string; name: string }[] = []
@@ -39,12 +39,12 @@ vi.mock("@/lib/agent-context", () => ({
 vi.mock("@/lib/use-api", () => ({ useApi: () => ({}) }))
 vi.mock("@/lib/team-sessions-context", () => ({ useTeamSessions: () => ({ addEntry: vi.fn() }) }))
 vi.mock("@/lib/workspace-context", () => ({ useWorkspace: () => ({ workspacePath: "/ws" }) }))
+vi.mock("@/lib/config-context", () => ({ useConfig: () => ({ config: { apiBaseUrl: "auto" } }) }))
 vi.mock("@/lib/use-chat-schedule", () => ({
   useChatSchedule: (source: { available: boolean }) => {
     observeScheduleSource(source)
     return {
       openSuggestion: source.available ? openScheduleSuggestion : undefined,
-      openOnSend: () => source.available && openScheduleOnSend(),
     }
   },
 }))
@@ -203,7 +203,6 @@ beforeEach(() => {
   createTeamSession.mockClear()
   observeScheduleSource.mockClear()
   openScheduleSuggestion.mockClear()
-  openScheduleOnSend.mockReset().mockReturnValue(false)
   maybeOfferFreeTrial.mockClear()
 })
 
@@ -342,9 +341,8 @@ describe("Team mode uses the same bucket as single-agent mode", () => {
 
 describe("Home offers a scheduled task from the current composer", () => {
   it("keeps Team context and the original text without sending a normal message", async () => {
-    const text = "每天早上8点提醒我喝水"
+    const text = "每天早上8点整理日报"
     agents = [{ id: OPENCODE_DEFAULT_AGENT_ID, name: "OpenCode" }, { id: "acp:helper", name: "Helper" }]
-    openScheduleOnSend.mockReturnValue(true)
     renderApp((patch) => patch(HOME_DRAFT_KEY, {
       text, mode: "team", agentId: OPENCODE_DEFAULT_AGENT_ID, memberIds: ["acp:helper"], membersTouched: true,
     }))
@@ -355,8 +353,6 @@ describe("Home offers a scheduled task from the current composer", () => {
     })
     fireEvent.click(screen.getByRole("button", { name: "schedule" }))
     expect(openScheduleSuggestion).toHaveBeenCalledOnce()
-    await act(async () => { fireEvent.click(screen.getByText("send")) })
-    expect(openScheduleOnSend).toHaveBeenCalledOnce()
     expect(maybeOfferFreeTrial).not.toHaveBeenCalled()
     expect(createSession).not.toHaveBeenCalled()
     expect(createTeamSession).not.toHaveBeenCalled()
@@ -368,7 +364,6 @@ describe("Home offers a scheduled task from the current composer", () => {
     const text = "每天早上8点读取这份报告"
     const wire = { type: "file", mime: "image/png", url: "data:image/png;base64,AAAA" }
     materializeResult = { attachments: [wire], noteText: "" }
-    openScheduleOnSend.mockReturnValue(true)
     renderApp((patch) => patch(HOME_DRAFT_KEY, { text, attachments: [fakeAttachment("file")] }))
 
     expect(observeScheduleSource).toHaveBeenLastCalledWith(expect.objectContaining({ text, available: false }))
@@ -377,7 +372,6 @@ describe("Home offers a scheduled task from the current composer", () => {
     await waitFor(() => expect(promptSpy).toHaveBeenCalledWith("new-session", text, expect.objectContaining({
       attachments: [wire],
     })))
-    expect(openScheduleOnSend).not.toHaveBeenCalled()
   })
 })
 
