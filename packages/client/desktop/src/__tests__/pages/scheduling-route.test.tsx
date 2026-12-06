@@ -395,6 +395,38 @@ test("AC-SCHED-030: the Home success link opens the exact task even when it is o
   expect(invoke).not.toHaveBeenCalledWith("scheduling_request", expect.objectContaining({ operation: "save" }))
 })
 
+test("AC-SCHED-030: refresh retries a confirmed task's temporarily unavailable detail", async () => {
+  const job: ScheduledJob = { ...saved, enabled: true, nextDue: Date.UTC(2040, 0, 2), definition: {
+    title: "Saved task on a later page", prompt: "Read the report", workspace: "/workspace", agentId: "opencode:default",
+    mode: { kind: "single" }, schedule: { kind: "daily", time: "09:00", timeZone: "UTC" },
+  } }
+  let detailReads = 0
+  invoke.mockImplementation(async (command, { operation, payload } = {}) => {
+    if (command !== "scheduling_request") return undefined
+    if (operation === "status") return { state: "ready" }
+    if (operation === "list") return { jobs: [], autoPaused: false, nextCursor: 40 }
+    if (operation === "history") return { runs: [] }
+    if (operation === "deliveryTargets") return { targets: [] }
+    if (operation === "preview") return { nextDue: job.nextDue }
+    if (operation === "job" && payload?.jobId === job.id) {
+      if (++detailReads === 1) throw "scheduler_unavailable"
+      return job
+    }
+    throw new Error(`Unexpected operation ${operation}`)
+  })
+  await router.navigate(`/scheduling?taskId=${job.id}`, { state: { confirmedScheduleId: job.id } })
+  render(<RouterProvider router={router} />)
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("schedule.savedDetailUnavailable")
+  expect(router.state.location.search).toBe(`?taskId=${job.id}`)
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "schedule.refresh" })))
+  expect(await screen.findByRole("heading", { name: "schedule.edit" })).toBeVisible()
+  expect(screen.getByLabelText("schedule.name")).toHaveValue(job.definition.title)
+  expect(router.state.location.search).toBe("")
+  expect(detailReads).toBe(2)
+  expect(invoke).not.toHaveBeenCalledWith("scheduling_request", expect.objectContaining({ operation: "save" }))
+})
+
 test("AC-SCHED-027: /scheduling starts with a sentence and requires a separate save", async () => {
   invoke.mockImplementation(async (command, { operation } = {}) => {
     if (command === "check_directory_exists") return true

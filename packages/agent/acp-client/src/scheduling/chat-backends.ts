@@ -307,6 +307,9 @@ export function createScheduledChatBackends({ manager, orchestration, teams }: D
   }
 
   return {
+    hasConfiguredAgent(id: string) {
+      return id.startsWith("acp:") && Boolean(manager.getAgentConfig(id.slice(4)))
+    },
     attachRecoveryStore(store: ScheduleStore) {
       unsubscribeAdmission?.()
       recoveryStore = store

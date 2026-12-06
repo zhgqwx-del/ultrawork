@@ -11,7 +11,12 @@ describe("AC-SCHED-029 Home scheduling intent", () => {
     ["创建定时任务：每天9点发送日报。时区用北京时间。", "explicit"],
     ["每天9点发送日报", "suggestion"],
     ["每天早上8点提醒我喝水", "explicit"],
+    ["创建定时任务：每天9点提醒我问客户「交付了吗？」", "explicit"],
+    ["Create a scheduled task: every day at 9 AM, remind me to ask 'Is it ready?'", "explicit"],
     ["创建定时任务：每天9点发送日报，可以吗？", "chat"],
+    ["每天9点提醒我喝水这句话怎么写？", "chat"],
+    ["每天提醒我的闹钟怎么修", "chat"],
+    ["每天不要提醒我喝水", "chat"],
     ["每天8点提醒我喝水。只做个示例，别真的创建。", "chat"],
     ["创建定时任务：每天9点发送日报。只是示例。", "chat"],
     ["创建定时任务：每天9点发送日报。先别创建。", "chat"],
@@ -26,6 +31,21 @@ describe("AC-SCHED-029 Home scheduling intent", () => {
     expect(analyzeHomeSchedule("创建定时任务：每天发送日报", timeZone, now)).toMatchObject({
       kind: "explicit", draft: { ok: false, reason: "time" },
     })
+  })
+
+  it.each([
+    ["每天提醒我喝水", "time"],
+    ["每天早上提醒我喝水", "time"],
+    ["每天8点左右提醒我喝水", "time"],
+    ["提醒我每天喝水", "time"],
+    ["Remind me to drink water every day", "time"],
+    ["每天9点和17点提醒我喝水", "multipleTimes"],
+    ["每天早上9点、晚上7点提醒我喝水", "multipleTimes"],
+    ["Every day at 9 AM and 5 PM, remind me to drink water", "multipleTimes"],
+    ["每天9点提醒我喝水（北京时间）", "timeZone"],
+    ["Every day at 9 AM UTC, remind me to drink water", "timeZone"],
+  ])("AC-SCHED-029: keeps the clear but incomplete reminder in scheduling for %s", (input, reason) => {
+    expect(analyzeHomeSchedule(input, timeZone, now)).toEqual({ kind: "explicit", draft: { ok: false, reason } })
   })
 })
 
@@ -133,6 +153,12 @@ describe("parseScheduleDraft", () => {
     ["创建定时任务：提醒我喝水，每周五早上8点", "提醒我喝水", "08:00", [5]],
     ["每个工作日9点，统计法定节假日的访客人数", "统计法定节假日的访客人数", "09:00", [1, 2, 3, 4, 5]],
     ["每个工作日9点生成包含北京时间的日报", "生成包含北京时间的日报", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点生成包含纽约时间的日报", "生成包含纽约时间的日报", "09:00", [1, 2, 3, 4, 5]],
+    ["Weekdays at 09:00, convert timestamps from EST to UTC", "convert timestamps from EST to UTC", "09:00", [1, 2, 3, 4, 5]],
+    ["Weekdays at 09:00, include New York time in the report", "include New York time in the report", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点，查询『法定节假日除外』的适用范围", "查询『法定节假日除外』的适用范围", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点提醒我向同事复述「交付了吗？明天8点签字」", "提醒我向同事复述「交付了吗？明天8点签字」", "09:00", [1, 2, 3, 4, 5]],
+    ["每个工作日9点朗读「先喝水，17点查邮箱」", "朗读「先喝水，17点查邮箱」", "09:00", [1, 2, 3, 4, 5]],
     ["每个工作日9点，检查试跑结果", "检查试跑结果", "09:00", [1, 2, 3, 4, 5]],
   ])("AC-SCHED-027: previews the full instruction and schedule for %s", (input, prompt, time, days) => {
     expect(parseScheduleDraft(input, timeZone, now)).toEqual({
@@ -148,6 +174,18 @@ describe("parseScheduleDraft", () => {
     ["每天9点提醒我开会，下午5点提醒我写纪要", "multipleTimes"],
     ["每天9点发送日报，17点半", "multipleTimes"],
     ["创建定时任务：每天9点发送日报。时区用北京时间。", "timeZone"],
+    ["创建定时任务：每天9点提醒我喝水（北京时间）", "timeZone"],
+    ["创建定时任务：每天9点提醒我喝水（纽约时间）", "timeZone"],
+    ["创建定时任务：每天9点提醒我喝水，按纽约时间", "timeZone"],
+    ["创建定时任务：每天9点提醒我喝水 按纽约时间", "timeZone"],
+    ["创建定时任务：每天9点提醒我喝水，America/New_York", "timeZone"],
+    ["Create a scheduled task: every day at 9 AM, send reports, in UTC", "timeZone"],
+    ["Create a scheduled task: every day at 9 AM, send reports (New York time)", "timeZone"],
+    ["Create a scheduled task: every day at 9 AM, send reports in UTC", "timeZone"],
+    ["创建定时任务：每个工作日9点提醒我喝水（法定节假日除外）", "holiday"],
+    ["Create a scheduled task: every day at 9 AM, send reports (except on public holidays)", "holiday"],
+    ["Create a scheduled task: every day at 9 AM, send reports except on public holidays", "holiday"],
+    ["创建定时任务：每个工作日9点提醒我喝水法定节假日除外", "holiday"],
     ["创建定时任务：每天9点发送日报。现在先试跑一次。", "trial"],
     ["创建定时任务：每个工作日9点发送日报，法定节假日除外。", "holiday"],
   ])("AC-SCHED-027: identifies what must be resolved for %s", (input, reason) => {

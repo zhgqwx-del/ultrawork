@@ -383,6 +383,11 @@ await $`cd ${path.join(rootDir, "packages/client/desktop")} && bun run --bun tau
 // Taking the first glob hit would happily verify and ship a stale DMG.
 const bundleDir = path.join(preparedBrand.targetDir, tauriTarget, "release/bundle")
 const appPath = path.join(bundleDir, "macos", `${productName}.app`)
+const appInfoPlist = path.join(appPath, "Contents", "Info.plist")
+const bundleMinimum = (await $`plutil -extract LSMinimumSystemVersion raw -o - ${appInfoPlist}`.quiet()).text().trim()
+if (bundleMinimum !== tauriConf.bundle.macOS.minimumSystemVersion) {
+  throw new Error(`${productName}.app declares macOS ${bundleMinimum}, expected ${tauriConf.bundle.macOS.minimumSystemVersion}`)
+}
 const dmgPrefix = `${productName}_${tauriConf.version}_`
 const dmgGlob = new Bun.Glob("*.dmg")
 const dmgFiles = Array.from(dmgGlob.scanSync(path.join(bundleDir, "dmg"))).filter((f) =>

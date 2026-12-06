@@ -98,3 +98,12 @@ bun run test src/__tests__/lib/parse-schedule-sentence.test.ts src/__tests__/lib
 ```sh
 bun test packages/agent/acp-client/src/__tests__/schedule-time.test.ts packages/agent/acp-client/src/__tests__/schedule-store.test.ts packages/agent/acp-client/src/__tests__/schedule-service.test.ts
 ```
+
+### 联合复核发现的回归
+
+| 场景 | 验收断言 |
+| --- | --- |
+| AC-SCHED-027／029 | 验证英文 `in UTC`、括号里的城市时区或节假日排除，原句保留，指令里正常出现的日期或时区文字仍可使用。验证缺时刻、同行多个时刻及动作正文内的问号引文。真实首页按 Enter 后无普通 Agent 请求、任务或运行。 |
+| AC-SCHED-030／031 | 旧的一次性计划重试被拒并经原 ID 查实没有记录后，允许用户另行提交有效计划。同一 ID 已创建或结果仍不明时保留原核对流程。打开已保存任务出现瞬时详情读取失败时，保持准确 ID 与保存确认，刷新只读定位同一任务。 |
+| AC-SCHED-030 | 切换工作区或后端配置后创建任务，核对保存模型属于当前上下文。在固定 ID 启用前校验执行者和已选择模型，失败不写任务、不新建会话。合法单 Agent 和 Team 继续走实际后端，同一 ID 重试优先回读。 |
+| 原生安装 | 从两个品牌实际 macOS `.app` 读取 `LSMinimumSystemVersion`，核对整包与随包侧车的最低版本 13.0。与同一产品提交的三平台 CI、真实调度、Chrome 与 WebKit 入口及 Windows/Linux 安装运行复测一起记录。 |

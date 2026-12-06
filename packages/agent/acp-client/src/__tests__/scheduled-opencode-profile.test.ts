@@ -5,6 +5,8 @@ import { join } from "node:path"
 import { DEFAULT_BRAND, resolveIdentity } from "@agent/brand"
 import { resolveOpenCodeProfile, resolveOpenCodeProfileForRun, resolveOpenCodeProfileForTask } from "../scheduling/opencode-profile"
 import { prepareOpenCodeTurn } from "../scheduling/prepare-opencode-turn"
+import { createSchedulingRoutes } from "../scheduling/schedule-routes"
+import { ScheduleService } from "../scheduling/schedule-service"
 import { ScheduleStore, type TaskDefinition } from "../scheduling/schedule-store"
 import { startDueRun } from "../scheduling/start-due-run"
 
@@ -74,7 +76,7 @@ interface Command {
 function openCodeFixture({
   username, password, workspace, prefix = "", model = "fixture/paid", smallModel,
   providers = [paidProvider], name, reportedWorkspace = workspace,
-  onCreate, onDiscard, discardStatus = 200, promptStatus = 204,
+  beforeProviders, onCreate, onDiscard, discardStatus = 200, promptStatus = 204,
 }: {
   username: string
   password: string
@@ -85,6 +87,7 @@ function openCodeFixture({
   reportedWorkspace?: string
   providers?: Array<typeof paidProvider | typeof freeProvider>
   name: string
+  beforeProviders?: () => Promise<void>
   onCreate?: () => void
   onDiscard?: () => void
   discardStatus?: number
@@ -108,6 +111,7 @@ function openCodeFixture({
         return Response.json({ model, small_model: smallModel })
       }
       if (req.method === "GET" && path === `${prefix}/provider`) {
+        await beforeProviders?.()
         return Response.json({ all: providers, connected: providers.map((p) => p.id) })
       }
       if (path === `${prefix}/session/${sessionId}/discard_empty` && req.method === "POST") {
@@ -141,6 +145,96 @@ function openCodeFixture({
     sessionId,
   }
 }
+
+it("AC-SCHED-030/031: creation checks the selected workspace model and preserves confirmed receipts", async () => {
+  const brand = managedBrand()
+  const workspace = join(brand.root, "creation-model-workspace")
+  let beforeProviders: (() => Promise<void>) | undefined
+  const server = openCodeFixture({
+    name: "creation_model", username: "managed-user", password: "managed-password", workspace,
+    async beforeProviders() { await beforeProviders?.() },
+  })
+  brand.profile({ kind: "managed" })
+  brand.env.OPENCODE_BASE_URL = server.baseUrl
+  const current = () => resolveOpenCodeProfile(brand.env)
+  const start = Date.parse("2026-12-01T09:00:00Z")
+  let now = start
+  const service = new ScheduleService(new ScheduleStore(":memory:"), {
+    now: () => now,
+    availabilityIssue: () => null,
+    routing: { current, resolve: current },
+    prepare: async () => { throw new Error("Creation must never prepare a turn") },
+    reconcile: async () => undefined,
+  })
+  const token = "b".repeat(64)
+  const app = createSchedulingRoutes(service, token)
+  const id = "e81cada9-11a0-48b8-bc11-8f280b78e2f4"
+  const submit = (definition: TaskDefinition) => app.request("/scheduling/jobs", {
+    method: "PUT", headers: { "Content-Type": "application/json", "X-Ultrawork-Schedule-Control": token },
+    body: JSON.stringify({ definition, enabled: true, creationId: id }),
+  })
+  async function changeBeforeCommit(definition: TaskDefinition, change: () => void): Promise<Response> {
+    let providerRequested!: () => void
+    let releaseProviders!: () => void
+    const requested = new Promise<void>((resolve) => { providerRequested = resolve })
+    const release = new Promise<void>((resolve) => { releaseProviders = resolve })
+    beforeProviders = async () => {
+      providerRequested()
+      await release
+    }
+    const pending = Promise.resolve(submit(definition))
+    try {
+      expect(await Promise.race([requested.then(() => true), pending.then(() => false)])).toBe(true)
+      change()
+    } finally {
+      releaseProviders()
+      beforeProviders = undefined
+    }
+    return pending
+  }
+  try {
+    const expired = await submit(task(workspace, {
+      model: "fixture/unavailable", schedule: { kind: "once", date: "2026-11-30", time: "10:00", timeZone: "UTC" },
+    }))
+    expect(expired.status).toBe(422)
+    expect(await expired.json()).toEqual({ error: "invalid_schedule" })
+    expect(server.requestCount()).toBe(0)
+
+    const unavailable = await submit(task(workspace, { model: "fixture/unavailable" }))
+    expect(unavailable.status).toBe(422)
+    expect(await unavailable.json()).toEqual({ error: "model_unavailable" })
+    expect(service.store.creationReceipt(id)).toEqual({ state: "missing", id })
+
+    const expiredDuringValidation = await changeBeforeCommit(task(workspace, {
+      schedule: { kind: "once", date: "2026-12-01", time: "10:00", timeZone: "UTC" },
+    }), () => { now = Date.parse("2026-12-01T10:00:00Z") })
+    expect(expiredDuringValidation.status).toBe(422)
+    expect(await expiredDuringValidation.json()).toEqual({ error: "invalid_schedule" })
+    expect(service.store.creationReceipt(id)).toEqual({ state: "missing", id })
+
+    now = start
+    const changedBackend = await changeBeforeCommit(task(workspace), () => {
+      brand.profile({ kind: "custom", baseUrl: "http://127.0.0.1:1", username: "different", password: "" })
+    })
+    expect(changedBackend.status).toBe(409)
+    expect(await changedBackend.json()).toEqual({ error: "profile_changed" })
+    expect(service.store.creationReceipt(id)).toEqual({ state: "missing", id })
+
+    brand.profile({ kind: "managed" })
+    const saved = await submit(task(workspace))
+    expect(saved.status).toBe(200)
+    const receipt = await saved.json()
+    expect(receipt).toMatchObject({ state: "saved", enabled: true, id })
+    const requestsAfterSave = server.requestCount()
+    expect(requestsAfterSave).toBe(8)
+    expect(await (await submit(task(workspace, { model: "fixture/unavailable" }))).json()).toEqual(receipt)
+    expect(server.requestCount()).toBe(requestsAfterSave)
+    expect(server.commands).toEqual([])
+    expect(service.store.history(id)).toEqual([])
+  } finally {
+    await service.close()
+  }
+})
 
 describe("scheduled OpenCode backend identity", () => {
   it("AC-SCHED-009/013: needs a valid host profile for the selected brand", () => {

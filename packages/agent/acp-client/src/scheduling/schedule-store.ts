@@ -123,6 +123,19 @@ export class ScheduleStoreError extends Error {
   }
 }
 
+export function validateScheduleNextTime(schedule: Schedule, now: number, enabled: boolean): number | null {
+  let nextDue: number | null
+  try {
+    nextDue = nextScheduleTime(schedule, now)
+  } catch {
+    throw new ScheduleStoreError("invalid_schedule", "Invalid schedule date, time or time zone")
+  }
+  if (enabled && nextDue === null) {
+    throw new ScheduleStoreError("invalid_schedule", "One-time schedule needs a future date")
+  }
+  return nextDue
+}
+
 interface SubmissionTarget {
   workspace: string
   backendIdentity: OpenCodeBackendIdentity
@@ -230,7 +243,7 @@ export class ScheduleStore {
       }
       const id = job?.id ?? randomUUID()
       const version = (job?.version ?? 0) + 1
-      const next = this.validateNextTime(definition.schedule, Math.max(now, job?.watermark ?? now), enabled)
+      const next = validateScheduleNextTime(definition.schedule, Math.max(now, job?.watermark ?? now), enabled)
       this.db.query(`
         INSERT INTO jobs (id, version, definition, enabled, next_due) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET version = excluded.version, definition = excluded.definition,
@@ -246,7 +259,7 @@ export class ScheduleStore {
       const existing = this.creationReceipt(id)
       if (existing.state !== "missing") return existing
       const definition = bindDefinition()
-      const nextDue = this.validateNextTime(definition.schedule, now, true)
+      const nextDue = validateScheduleNextTime(definition.schedule, now, true)
       // A retry must never take the versioned edit path or replace a tombstone.
       this.db.query("INSERT INTO jobs (id, version, definition, enabled, next_due) VALUES (?, 1, ?, 1, ?)")
         .run(id, JSON.stringify(definition), nextDue)
@@ -669,19 +682,6 @@ export class ScheduleStore {
 
   private job(id: string): Job | null {
     return this.db.query<Job, [string]>("SELECT * FROM jobs WHERE id = ? AND deleted = 0").get(id)
-  }
-
-  private validateNextTime(schedule: Schedule, now: number, enabled: boolean): number | null {
-    let nextDue: number | null
-    try {
-      nextDue = nextScheduleTime(schedule, now)
-    } catch {
-      throw new ScheduleStoreError("invalid_schedule", "Invalid schedule date, time or time zone")
-    }
-    if (enabled && nextDue === null) {
-      throw new ScheduleStoreError("invalid_schedule", "One-time schedule needs a future date")
-    }
-    return nextDue
   }
 
   private jobMetadata(job: Job) {

@@ -41,6 +41,8 @@ export const zhHant: Record<string, string> = {
   "schedule.desktopOnly": "請在桌面應用中管理定時任務。",
   "schedule.loading": "正在連線定時服務…",
   "schedule.readFailed": "部分定時記錄載入失敗，請重新整理重試。",
+  "schedule.detailUnavailable": "暫時無法讀取任務詳情。重新整理後可重試開啟該任務。",
+  "schedule.savedDetailUnavailable": "定時任務已儲存，暫時無法讀取詳情。重新整理後可重試開啟該任務。",
   "schedule.refresh": "重新整理定時任務",
   "schedule.create": "新建定時任務",
   "schedule.fromChat": "設為定時任務",

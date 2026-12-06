@@ -103,11 +103,23 @@ test("AC-SCHED-029: only the dedicated keyboard-activated Home action creates a 
 
 test.each([
   ["创建定时任务：每天制作日报", "schedule.quickFill.time"],
+  ["每天提醒我喝水", "schedule.quickFill.time"],
+  ["每天8点左右提醒我喝水", "schedule.quickFill.time"],
+  ["提醒我每天喝水", "schedule.quickFill.time"],
+  ["Remind me to drink water every day", "schedule.quickFill.time"],
   ["创建定时任务：每天9点发送日报，17点半", "schedule.quickFill.multipleTimes"],
   ["每天9点提醒我喝水，下午5点提醒我写纪要", "schedule.quickFill.multipleTimes"],
+  ["每天9点和17点提醒我喝水", "schedule.quickFill.multipleTimes"],
+  ["每天早上9点、晚上7点提醒我喝水", "schedule.quickFill.multipleTimes"],
   ["创建定时任务：每天9点发送日报。时区用北京时间。", "schedule.quickFill.timeZone"],
+  ["创建定时任务：每天9点提醒我喝水（北京时间）", "schedule.quickFill.timeZone"],
+  ["创建定时任务：每天9点提醒我喝水（纽约时间）", "schedule.quickFill.timeZone"],
+  ["创建定时任务：每天9点提醒我喝水，按纽约时间", "schedule.quickFill.timeZone"],
+  ["Create a scheduled task: every day at 9 AM, send reports, in UTC", "schedule.quickFill.timeZone"],
+  ["Create a scheduled task: every day at 9 AM, send reports (New York time)", "schedule.quickFill.timeZone"],
   ["创建定时任务：每天9点发送日报。现在先试跑一次。", "schedule.quickFill.trial"],
   ["创建定时任务：每个工作日9点发送日报，法定节假日除外。", "schedule.quickFill.holiday"],
+  ["创建定时任务：每个工作日9点提醒我喝水（法定节假日除外）", "schedule.quickFill.holiday"],
 ])("AC-SCHED-029: unresolved explicit request stays in Home (%s)", async (input, reason) => {
   const composer = openHome(input)
   expect(await screen.findByText(reason)).toBeVisible()
@@ -115,7 +127,27 @@ test.each([
   expect(composer).toHaveValue(input)
   expect(screen.queryByRole("button", { name: "schedule.home.create" })).not.toBeInTheDocument()
   expect(fixture.createSession).not.toHaveBeenCalled()
+  expect(fixture.prompt).not.toHaveBeenCalled()
   expect(fixture.create).not.toHaveBeenCalled()
+})
+
+test.each([
+  "提醒我问客户「交付了吗？」",
+  "提醒我向同事复述「交付了吗？明天8点签字」",
+])("AC-SCHED-029: preserves the quoted wording inside an explicit scheduled instruction %s", async (instruction) => {
+  const input = `创建定时任务：每天9点${instruction}`
+  const composer = openHome(input)
+  const create = await screen.findByRole("button", { name: "schedule.home.create" })
+  await waitFor(() => expect(create).toBeEnabled())
+  await act(async () => fireEvent.keyDown(composer, { key: "Enter" }))
+  expect(composer).toHaveValue(input)
+  expect(fixture.prompt).not.toHaveBeenCalled()
+  expect(fixture.create).not.toHaveBeenCalled()
+
+  fireEvent.click(create)
+  await waitFor(() => expect(fixture.create).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ prompt: instruction }), expect.any(String),
+  ))
 })
 
 test.each([

@@ -233,6 +233,47 @@ test("AC-SCHED-030: homepage creation returns the saved schedule after the previ
   expect(preparations).toBe(0)
 })
 
+test("AC-SCHED-029/031: fixed-ID creation rejects a missing executor or Team member before saving", async () => {
+  const configured = new Set(["acp:leader", "acp:member"])
+  const store = new ScheduleStore(database)
+  const service = new ScheduleService(store, {
+    now: () => due - 1000,
+    availabilityIssue: () => null,
+    supportedModes: ["opencode", "external", "team"],
+    hasConfiguredAgent: (id: string) => configured.has(id),
+    prepare: async () => { throw new Error("Creation must never prepare a turn") },
+    reconcile: async () => undefined,
+  })
+  services.push(service)
+  const app = createSchedulingRoutes(service, auth["X-Ultrawork-Schedule-Control"])
+  const id = "a4880245-64d4-4cdf-a187-cafb7d50d483"
+  const submit = (definition: TaskDefinition) => app.request("/scheduling/jobs", {
+    method: "PUT", headers: auth, body: JSON.stringify({ definition, enabled: true, creationId: id }),
+  })
+  const team = { ...task, agentId: "acp:leader", mode: { kind: "team" as const, memberIds: ["acp:member"] } }
+  for (const { definition, reason } of [
+    { definition: { ...team, mode: { ...team.mode, memberIds: [] } }, reason: "team_unavailable" },
+    { definition: { ...team, mode: { ...team.mode, memberIds: ["acp:removed"] } }, reason: "agent_unavailable" },
+    { definition: { ...team, agentId: "acp:removed" }, reason: "agent_unavailable" },
+    { definition: { ...task, agentId: "acp:removed" }, reason: "agent_unavailable" },
+  ]) {
+    const rejected = await submit(definition)
+    expect(rejected.status).toBe(422)
+    expect(await rejected.json()).toEqual({ error: reason })
+    expect(store.creationReceipt(id)).toEqual({ state: "missing", id })
+    expect(store.history(id)).toEqual([])
+  }
+
+  const saved = await submit(team)
+  expect(saved.status).toBe(200)
+  const receipt = await saved.json()
+  expect(receipt).toMatchObject({ state: "saved", enabled: true, id })
+  configured.delete("acp:member")
+  expect(await (await submit(team)).json()).toEqual(receipt)
+  expect(store.jobDetail(id).definition.mode).toEqual(team.mode)
+  expect(store.history(id)).toEqual([])
+})
+
 test("AC-SCHED-031: fixed creation IDs are private, survive reopen and identify edited or deleted tasks", async () => {
   const creationId = "75287cce-d6e5-4145-a45f-156d6bdaebb3"
   const otherId = "30ba21f9-71b7-47df-bb57-c2616c02348a"

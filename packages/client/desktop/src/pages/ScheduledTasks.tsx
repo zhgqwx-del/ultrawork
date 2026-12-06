@@ -98,7 +98,8 @@ export function ScheduledTasksPage() {
   const [readFailed, setReadFailed] = useState(false)
   const [notice, setNotice] = useState<string>()
   const [error, setError] = useState<string>()
-  const [taskLinkFailed, setTaskLinkFailed] = useState(false)
+  const [failedTaskLink, setFailedTaskLink] = useState<string>()
+  const [taskLinkRetry, setTaskLinkRetry] = useState(0)
   const mounted = useRef(false)
   const requestVersion = useRef(0)
   const mutation = useRef(false)
@@ -114,7 +115,8 @@ export function ScheduledTasksPage() {
   const jobs = loadedJobs ? jobPage.jobs : []
   const nextCursor = loadedJobs ? jobPage.nextCursor : undefined
   const canBrowse = ready || !!jobPage?.jobs.length || cursor !== undefined || runs.length > 0 || !!pendingRuns?.length
-  const handoff = (locationState as { chatScheduleDraft?: ChatScheduleHandoff } | null)?.chatScheduleDraft
+  const routeState = locationState as { chatScheduleDraft?: ChatScheduleHandoff; confirmedScheduleId?: string } | null
+  const handoff = routeState?.chatScheduleDraft
 
   useEffect(() => {
     if (handoff && receivedHandoffKey.current !== key) {
@@ -128,27 +130,27 @@ export function ScheduledTasksPage() {
     pendingHandoff.current = undefined
   }, [handoff, hash, key, navigate, pathname, ready, search])
 
+  const clearTaskLink = useCallback(() => {
+    const params = new URLSearchParams(search)
+    params.delete("taskId")
+    navigate({ pathname, search: params.toString(), hash }, { replace: true })
+  }, [hash, navigate, pathname, search])
+
   useEffect(() => {
     if (!taskLink || !ready || handoff) return
     let cancelled = false
-    function closeLink() {
-      const params = new URLSearchParams(search)
-      params.delete("taskId")
-      navigate({ pathname, search: params.toString(), hash }, { replace: true })
-    }
-    setTaskLinkFailed(false)
+    setFailedTaskLink(undefined)
     void schedulingClient.job(taskLink).then((job) => {
       if (cancelled) return
       editorReturn.current = { top: 0, actionId: "schedule-create" }
       setEditor({ kind: "edit", job })
-      closeLink()
+      clearTaskLink()
     }, () => {
       if (cancelled) return
-      setTaskLinkFailed(true)
-      closeLink()
+      setFailedTaskLink(taskLink)
     })
     return () => { cancelled = true }
-  }, [handoff, hash, navigate, pathname, ready, search, taskLink])
+  }, [clearTaskLink, handoff, ready, taskLink, taskLinkRetry])
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0
@@ -298,7 +300,8 @@ export function ScheduledTasksPage() {
       actionId: value.kind === "edit" ? `schedule-actions-${value.job.id}` : "schedule-create",
     }
     setError(undefined)
-    setTaskLinkFailed(false)
+    setFailedTaskLink(undefined)
+    if (taskLink) clearTaskLink()
     setNotice(undefined)
     setTargets(null)
     setEditor(value)
@@ -404,6 +407,9 @@ export function ScheduledTasksPage() {
   const historyTaskTitle = jobFilter && (jobById.get(jobFilter)?.definition.title ??
     (jobRuns?.jobId === jobFilter ? jobRuns.title : undefined) ?? visibleRuns[0]?.job_title)
   const deviceTimeZone = view === "history" ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined
+  const taskLinkError = taskLink && failedTaskLink === taskLink
+    ? t(routeState?.confirmedScheduleId === taskLink ? "schedule.savedDetailUnavailable" : "schedule.detailUnavailable")
+    : undefined
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground">
@@ -418,7 +424,10 @@ export function ScheduledTasksPage() {
               <p className="text-sm text-muted-foreground">{t("schedule.backgroundHint")}</p>
             </div>
             <div className="flex flex-wrap gap-2">
-              {native && <Button type="button" size="sm" variant="ghost" onClick={() => void refresh()} aria-label={t("schedule.refresh")}><RefreshCw /></Button>}
+              {native && <Button type="button" size="sm" variant="ghost" onClick={() => {
+                if (taskLinkError) setTaskLinkRetry((revision) => revision + 1)
+                void refresh()
+              }} aria-label={t("schedule.refresh")}><RefreshCw /></Button>}
               <Button id="schedule-create" type="button" size="sm" onClick={() => beginEditing({ kind: "create" })} disabled={!ready || busy}><Plus />{t("schedule.create")}</Button>
             </div>
           </header>}
@@ -426,7 +435,7 @@ export function ScheduledTasksPage() {
           {native && (!status || status.state === "starting") && <p role="status" className="text-sm text-muted-foreground">{t("schedule.loading")}</p>}
           {native && status?.state === "unavailable" && <p role="status" className="rounded-lg border border-border p-3 text-sm">{reason(status.reason) ?? t("schedule.reason.scheduler_unavailable")}</p>}
           {readFailed && ready && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t("schedule.readFailed")}</p>}
-          {(error || taskLinkFailed) && <p role="alert" className="rounded-lg border border-border p-3 text-sm text-red-700 dark:text-red-300">{error ?? t("schedule.actionFailed")}</p>}
+          {(error || taskLinkError) && <p role="alert" className="rounded-lg border border-border p-3 text-sm text-red-700 dark:text-red-300">{error ?? taskLinkError}</p>}
           {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
           {!editor && ready && recoveryRun && <section aria-labelledby="schedule-recovery-title" className="grid gap-2 rounded-lg border border-border p-4 text-sm">
             <h2 id="schedule-recovery-title" className="font-medium">{t("schedule.recovery.title")}</h2>

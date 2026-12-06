@@ -11,7 +11,8 @@ type Attempt = { id: string; definition: TaskDefinition; sourceText: string }
 
 const key = `ultrawork:${APP_BRAND.brandId}:pending-schedule-creation`
 const rejectedBeforeWrite = new Set(["invalid_request", "invalid_schedule", "workspace_unavailable", "unsupported_task",
-  "team_unavailable", "delivery_target_invalid", "forbidden"])
+  "team_unavailable", "agent_unavailable", "model_unavailable", "trial_consent_required", "connection_failed",
+  "profile_changed", "delivery_target_invalid", "forbidden"])
 // Only the UUID survives a WebView restart. The in-memory attempt also survives navigation.
 let attemptInView: Attempt | undefined
 let activeOperation: "submitting" | "checking" | undefined
@@ -49,9 +50,9 @@ export function useScheduleCreation(onSaved: (sourceText: string) => void, apiBa
   const onSavedRef = useRef(onSaved)
   onSavedRef.current = onSaved
 
-  const finish = useCallback((receipt: ScheduleCreationReceipt): CreationState => {
+  const finish = useCallback((receipt: ScheduleCreationReceipt, expiredAttempt = false): CreationState => {
     const attempt = attemptInView?.id === receipt.id ? attemptInView : undefined
-    if (receipt.state === "missing" && attempt) {
+    if (receipt.state === "missing" && attempt && !expiredAttempt) {
       return { kind: "unknown" }
     }
     clearPending(receipt.id)
@@ -120,10 +121,10 @@ export function useScheduleCreation(onSaved: (sourceText: string) => void, apiBa
     for (const show of views) show(result)
   }
 
-  async function reconcile(id: string): Promise<CreationState> {
+  async function reconcile(id: string, expiredAttempt = false): Promise<CreationState> {
     const status = await schedulingClient.status()
     return status.state === "ready" && status.supportsCreationId
-      ? finish(await schedulingClient.creation(id))
+      ? finish(await schedulingClient.creation(id), expiredAttempt)
       : { kind: "unknown" }
   }
 
@@ -131,8 +132,9 @@ export function useScheduleCreation(onSaved: (sourceText: string) => void, apiBa
     try {
       return finish(await schedulingClient.create(attempt.definition, attempt.id))
     } catch (error) {
-      // A rejection of a retry cannot resolve what happened to the original write.
-      if (retrying) return reconcile(attempt.id)
+      // Query the original ID after a rejected retry. An expired one-time definition
+      // can be replaced once the ready scheduler confirms that ID has no task.
+      if (retrying) return reconcile(attempt.id, error === "invalid_schedule" && attempt.definition.schedule.kind === "once")
       if (typeof error === "string" && rejectedBeforeWrite.has(error)) {
         clearPending(attempt.id)
         return { kind: "failed", reason: error }

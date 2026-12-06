@@ -125,17 +125,18 @@ test("AC-SCHED-031: a Home remount can confirm its in-memory attempt without ano
   expect(localStorage.length).toBe(0)
 })
 
-test("AC-SCHED-030/031: a definite rejection preserves the input and does not retry without an ID", async () => {
+test.each(["invalid_request", "agent_unavailable", "model_unavailable", "trial_consent_required", "connection_failed", "profile_changed"])(
+  "AC-SCHED-030/031: a definite %s rejection preserves the input and does not retry without an ID", async (reason) => {
   invoke.mockImplementation(async (command, { operation, payload } = {}) => {
     if (command === "check_directory_exists") return true
-    if (operation === "save" && typeof payload.creationId === "string") throw "invalid_request"
+    if (operation === "save" && typeof payload.creationId === "string") throw reason
     throw new Error(`Unexpected command ${command}/${operation}`)
   })
   const onSaved = vi.fn()
   const { result } = renderHook(() => useScheduleCreation(onSaved, "auto"))
   await act(async () => result.current.submit(definition, source))
 
-  expect(result.current.state).toEqual({ kind: "failed", reason: "invalid_request" })
+  expect(result.current.state).toEqual({ kind: "failed", reason })
   expect(onSaved).not.toHaveBeenCalled()
   expect(invoke.mock.calls.filter(([, args]) => args?.operation === "save")).toHaveLength(1)
   expect(localStorage.length).toBe(0)
@@ -243,4 +244,45 @@ test("AC-SCHED-031: a retry rejection preserves an unknown ID until its receipt 
   expect(result.current.state).toEqual({ kind: "saved", receipt: saved(id) })
   expect(onSaved).toHaveBeenCalledExactlyOnceWith(source)
   expect(localStorage.length).toBe(0)
+})
+
+test("AC-SCHED-030/031: a rejected expired once schedule can be replaced after the same ID is confirmed missing", async () => {
+  const once: TaskDefinition = { ...definition, schedule: { kind: "once", date: "2040-01-01", time: "09:00", timeZone: "Asia/Shanghai" } }
+  const ids: string[] = []
+  invoke.mockImplementation(async (command, { operation, payload } = {}) => {
+    if (command === "check_directory_exists") return true
+    if (operation === "save") {
+      ids.push(payload.creationId)
+      if (ids.length === 1) throw "scheduler_unavailable"
+      if (ids.length === 2) {
+        expect(payload.definition).toEqual(once)
+        expect(payload.creationId).toBe(ids[0])
+        throw "invalid_schedule"
+      }
+      expect(payload.definition).toEqual(definition)
+      return saved(payload.creationId)
+    }
+    if (operation === "status") return { state: "ready", supportsCreationId: true }
+    if (operation === "job") {
+      expect(payload).toEqual({ jobId: ids[0], creation: true })
+      expect(Object.values(localStorage)).toEqual([ids[0]])
+      return { state: "missing", id: ids[0] }
+    }
+    throw new Error(`Unexpected command ${command}/${operation}`)
+  })
+  const onSaved = vi.fn()
+  const { result } = renderHook(() => useScheduleCreation(onSaved, "auto"))
+
+  await act(async () => result.current.submit(once, "Run on January 1"))
+  expect(result.current.state.kind).toBe("unknown")
+  await act(async () => result.current.retry())
+  expect(result.current.state.kind).toBe("missing")
+  expect(localStorage.length).toBe(0)
+  expect(onSaved).not.toHaveBeenCalled()
+
+  await act(async () => result.current.submit(definition, source))
+  expect(ids).toHaveLength(3)
+  expect(ids[2]).not.toBe(ids[0])
+  expect(result.current.state.kind).toBe("saved")
+  expect(onSaved).toHaveBeenCalledExactlyOnceWith(source)
 })

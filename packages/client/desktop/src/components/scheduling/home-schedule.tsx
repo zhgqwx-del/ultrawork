@@ -171,7 +171,9 @@ export function HomeSchedule({ request, sourceText, workspace, agentId, agents, 
         {state.kind === "failed" && <p>{failureText}</p>}
       </div>
       {state.kind !== "submitting" && state.kind !== "checking" && <div className="flex flex-wrap items-center gap-2">
-        {receipt && <Button asChild size="sm" variant="outline"><Link to={`${SCHEDULED_TASKS_PATH}?taskId=${encodeURIComponent(receipt.id)}`}>{t("schedule.home.view")}</Link></Button>}
+        {receipt && <Button asChild size="sm" variant="outline">
+          <Link to={`${SCHEDULED_TASKS_PATH}?taskId=${encodeURIComponent(receipt.id)}`} state={{ confirmedScheduleId: receipt.id }}>{t("schedule.home.view")}</Link>
+        </Button>}
         {state.kind === "unknown" && <Button type="button" size="sm" variant="outline" onClick={() => void creation.retry()}>{t("schedule.home.retry")}</Button>}
         {state.kind !== "unknown" && <Button type="button" size="sm" variant="ghost" onClick={creation.dismiss}>{t("schedule.home.dismiss")}</Button>}
       </div>}

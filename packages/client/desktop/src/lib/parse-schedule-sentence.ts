@@ -28,7 +28,10 @@ const promptSeparator = /^[\s,，、:：;；.。]+/
 const clockConjunction = /^(?:[-–—~～到至和或]|(?:and|or|to|until)\b)\s*/i
 const clauseSeparator = /[;；。!！?？,，]|\s+(?:and|or|then)\s+|同时|同時|然后|然後|以及|另外/i
 const unsupportedClockSuffix = /^(?:左右|以后|以後|之后|之後|之前)/
-const timeZoneSuffix = /^(?:北京时间|北京時間|[+-][0-9]{2}:[0-9]{2}|(?:[a-z]+\/[a-z_]+|UTC|GMT|PST|PDT|EST|EDT|CST|CDT|MST|MDT|CET|CEST|JST|KST|SGT|HKT)\b)/i
+const zoneReference = String.raw`(?:北京时间|北京時間|纽约时间|紐約時間|(?:Beijing|New\s+York)\s+time|[a-z_]+(?:/[a-z0-9_+-]+)+|[+-]\d{2}:\d{2}|(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?|PST|PDT|EST|EDT|CST|CDT|MST|MDT|CET|CEST|JST|KST|SGT|HKT)`
+const timeZoneSuffix = new RegExp(`^${zoneReference}(?![a-z0-9_/])`, "i")
+const exactTimeZone = new RegExp(`^${zoneReference}$`, "i")
+const frequencyPrefixes = [daily, workweek, chineseWeek, englishWeek, relativeDate, explicitDate]
 const dayMilliseconds = 86_400_000
 
 const periodRanges: Record<string, readonly [number, number]> = {
@@ -96,6 +99,38 @@ function clockAtStart(text: string): RegExpExecArray | null {
   return colonClock.exec(text) ?? chineseClock.exec(text) ?? englishClock.exec(text)
 }
 
+function scheduleSyntax(text: string): string {
+  return text.replace(/[０-９：]/g, (char) => char.normalize("NFKC"))
+}
+
+/** Ignore quoted content when interpreting intent, timing and qualifiers. Keep the original instruction for saving. */
+export function withoutQuotedText(text: string): string {
+  return text.replace(/「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|"[^"\n]*"|`[^`]*`/g, " ")
+    .replace(/(^|[\s(:,])'[^'\n]*'(?![a-z0-9])/gi, "$1 ")
+}
+
+export function isTimeZoneReference(text: string): boolean {
+  return exactTimeZone.test(text)
+}
+
+/** Locate the instruction even when its time is incomplete. Use for intent only, never as a saved plan. */
+export function instructionAfterSchedulePrefix(text: string): string | undefined {
+  const syntax = scheduleSyntax(text.trimStart())
+  const frequency = frequencyPrefixes.map((pattern) => pattern.exec(syntax)).find((match) => match !== null)
+  if (!frequency) return undefined
+  let remainder = syntax.slice(frequency[0].length).replace(clockSeparator, "")
+  let clock = clockAtStart(remainder)
+  if (!clock) return remainder.replace(/^(?:凌晨|早上|上午|中午|下午|晚上)\s*/, "")
+
+  while (clock) {
+    remainder = remainder.slice(clock[0].length).replace(promptSeparator, "")
+    const next = remainder.replace(clockConjunction, "")
+    clock = clockAtStart(next)
+    if (clock) remainder = next
+  }
+  return remainder.replace(timeZoneSuffix, "").replace(unsupportedClockSuffix, "").replace(promptSeparator, "")
+}
+
 function clockTime({ hour, minute, half, period, meridiem }: Record<string, string | undefined>): string | null {
   if (!hour || (period && meridiem)) return null
   let hours = clockNumber(hour)
@@ -127,7 +162,7 @@ export function readScheduleSentence(input: string, timeZone: string, now = Date
 
   const sentence = input.trimStart()
   // These substitutions preserve lengths so the model instruction can retain the original text.
-  const syntax = sentence.replace(/[０-９：]/g, (char) => char.normalize("NFKC"))
+  const syntax = scheduleSyntax(sentence)
   const head = readFrequency(syntax, formatter, now)
   if (!head) return { ok: false, reason: "pattern" }
   const suffix = syntax.slice(head.length)
@@ -147,7 +182,7 @@ export function readScheduleSentence(input: string, timeZone: string, now = Date
   if (clockAtStart(afterConjunction) || (afterConjunction !== promptSyntax && /^[0-9]/.test(afterConjunction))) {
     return { ok: false, reason: "multipleTimes" }
   }
-  if (promptSyntax.split(clauseSeparator).some((clause) => {
+  if (withoutQuotedText(promptSyntax).split(clauseSeparator).some((clause) => {
     const trimmed = clause.trimStart()
     const next = readFrequency(trimmed, formatter, now)
     return next && clockAtStart(trimmed.slice(next.length).replace(clockSeparator, ""))

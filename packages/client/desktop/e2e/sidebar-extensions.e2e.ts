@@ -79,8 +79,13 @@ const scheduler = new ScheduleService(scheduleStore, {
 })
 const controlToken = "a".repeat(64)
 const scheduleRoutes = createSchedulingRoutes(scheduler, controlToken)
+let temporarilyUnavailableTask: string | undefined
 
 async function schedulingFixture({ operation, payload }: { operation: string; payload?: Record<string, unknown> }) {
+  if (operation === "job" && temporarilyUnavailableTask && payload?.jobId === temporarilyUnavailableTask) {
+    temporarilyUnavailableTask = undefined
+    throw new Error("scheduler_unavailable")
+  }
   const readRoutes: Record<string, string> = {
     status: "status", list: "jobs", job: "job", history: "history", sessions: "sessions", deliveryTargets: "delivery-targets",
   }
@@ -100,6 +105,7 @@ async function schedulingFixture({ operation, payload }: { operation: string; pa
 }
 
 const results: string[] = []
+const browserErrors: string[] = []
 const check = (name: string, ok: boolean, detail: string) => {
   results.push(`${ok ? "✓" : "✗ FAIL"}  ${name}  [${detail}]`)
   return ok
@@ -153,6 +159,7 @@ try {
     : await chromium.launch({ channel: "chrome", headless: true })
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, timezoneId: "Asia/Shanghai" })
   page.setDefaultTimeout(5000)
+  page.on("pageerror", (error) => browserErrors.push(error.message))
   await page.exposeFunction("schedulingFixture", schedulingFixture)
   await page.addInitScript(({ ws, pw, ports, brand }) => {
     const handlers: Record<string, any> = {
@@ -240,6 +247,32 @@ try {
   const name = form.getByRole("textbox", { name: /Task name/ })
   await page.setViewportSize({ width: 900, height: 600 })
   const createEnabled = page.getByRole("button", { name: "Create and enable", exact: true })
+  let unexpectedPrompts = 0
+  // Intercept the regression's ordinary-send path before it can reach a model.
+  const ordinaryPromptRoute = /\/session\/[^/?]+\/(?:prompt_async|message)(?:\?|$)/
+  await page.route(ordinaryPromptRoute, async (route) => {
+    if (route.request().method() !== "POST") return route.continue()
+    unexpectedPrompts++
+    await route.abort()
+  })
+  for (const [request, hint] of [
+    ["Create a scheduled task: every day at 9 AM, send reports, in UTC", /time zone/i],
+    ["创建定时任务：每天9点提醒我喝水（纽约时间）", /time zone/i],
+    ["创建定时任务：每个工作日9点发送日报（法定节假日除外）", /holiday/i],
+    ["每天提醒我喝水", /time of day|specific time|enter a time/i],
+    ["每天9点和17点提醒我喝水", /one time/i],
+  ] as const) {
+    await composer.fill(request)
+    const preview = page.getByRole("region", { name: "Scheduled task preview" })
+    await preview.getByRole("status").filter({ hasText: hint }).waitFor()
+    await composer.press("Enter")
+    allPass = check(`AC-SCHED-029: ${request} needs clarification`,
+      new URL(page.url()).pathname === "/" && await composer.inputValue() === request &&
+      await createEnabled.count() === 0 && unexpectedPrompts === 0 &&
+      scheduleStore.jobs().jobs.length === 0 && scheduleStore.history().length === 0,
+      "original text retained, no save, run, or ordinary prompt") && allPass
+  }
+  await page.unroute(ordinaryPromptRoute)
   await composer.fill(originalSentence)
   await poll("a complete explicit plan provides a ready Create and enable button", () => createEnabled.isEnabled(), 5000)
   for (const [entry, source] of [["Review or edit", originalSentence], ["Set as scheduled task", implicitSentence]]) {
@@ -272,7 +305,13 @@ try {
     created?.enabled === true && created.nextDue !== null && createdDefinition?.prompt === originalBody &&
     weekly?.kind === "weekly" && weekly.time === "09:00" && weekly.timeZone === "Asia/Shanghai" &&
     weekly.days.join(",") === "1,2,3,4,5", "one enabled schedule with the previewed time and instruction") && allPass
+  temporarilyUnavailableTask = created.id
   await page.getByRole("link", { name: "View task", exact: true }).click()
+  await page.getByRole("alert").filter({ hasText: /scheduled task was saved/i }).waitFor()
+  allPass = check("AC-SCHED-030: a temporary detail failure retains the confirmed save and its target",
+    new URL(page.url()).searchParams.get("taskId") === created.id && scheduleStore.jobs().jobs.length === 1,
+    "the original task ID is retained without another write") && allPass
+  await page.getByRole("button", { name: "Refresh scheduled tasks" }).click()
   const linkedTask = page.getByRole("form", { name: "Edit task" })
   const linkedName = linkedTask.getByRole("textbox", { name: /Task name/ })
   await linkedName.waitFor()
@@ -428,6 +467,7 @@ try {
 } catch (e) {
   allPass = false
   results.push(`✗ FAIL  harness error  [${(e as Error).message}]`)
+  for (const error of browserErrors.slice(-5)) console.error("Browser runtime error:", error)
 } finally {
   auxiliary.stop()
   viteReservation.stop()
