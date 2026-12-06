@@ -270,15 +270,22 @@ async function probeInstalledHost(executable: string, variant: string) {
       const databasePath = path.join(env.XDG_DATA_HOME!, identity.namespace, "scheduling", "schedules.sqlite")
       await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier, databasePath)
     }
-    if (windows) run("taskkill.exe", ["/PID", String(pid), "/T", "/F"])
-    else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
+    if (windows) {
+      const termination = spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "inherit", timeout: 240_000, windowsHide: true,
+      })
+      // taskkill reports one status for the whole tree. The verified test processes still need to exit.
+      if (termination.error || termination.status !== 0) {
+        console.warn(`taskkill for ${variant} returned ${termination.error?.message ?? termination.status ?? termination.signal}. Checking installed host and sidecar exit.`)
+      }
+    } else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
     await waitFor(`${variant} host and sidecar cleanup`, 15_000, () => {
       assert(exited())
       for (const sidecarPid of ownedPids) assert(!alive(sidecarPid), `Sidecar ${sidecarPid} is still alive`)
       if (!windows) assert(!existsSync(registryFile), "Graceful shutdown did not remove the runtime registry")
     })
     clean = true
-    console.log(`PASS ${variant}: ${windows ? "test-owned process tree terminated" : "SIGTERM removed the registry and all four sidecars"}`)
+    console.log(`PASS ${variant}: ${windows ? "test-owned host and all four sidecars terminated" : "SIGTERM removed the registry and all four sidecars"}`)
   } catch (error) {
     console.error(error)
     if (log) console.error(log)
