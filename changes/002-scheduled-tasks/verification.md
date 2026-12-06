@@ -561,3 +561,18 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 | AC-SCHED-030／031 | 过期的一次性请求在重试被拒后持续占用首页创建。确认保存后详情瞬时失败会清除回执中的任务 ID。两条回归在旧实现均失败。 | 重试核对原 ID 后才解除过期请求。详情失败保留原 ID 和保存反馈，刷新重试走只读路径。 |
 | AC-SCHED-030 | 工作区切换后仍读取旧模型。实际私有入口会为不存在的 Agent、Team 成员或不可用模型返回成功。 | 工作区或后端切换时隔离旧模型状态和迟到结果，固定 ID 新任务校验当前配置。失败零写入和零新会话。先查已有回执，从实际队列运行合法模式。 |
 | macOS 安装 | 两品牌原安装包 Info.plist 声明 10.15，含 Intel 和 Apple Silicon 的四个随包侧车最低均为 13.0。旧发布配置在新契约用例中失败。 | 共享配置和实际 `.app` 的最低版本均为 13.0，签名、公证和两架构继续核对。 |
+
+修复产品提交 `d9d2c335c53b9a14f941f8e25a164b2a42c041a7`。本机桌面 127 个文件、1295 项通过。定时服务和 SQLite 六个套件共 50 项、Rust 控制链 8 项、发布契约 10 项通过。9 个包类型检查、繁体字典及 STDD 文档检查通过。Chrome 与 WebKit 单独复跑均为 44/44，覆盖实际 Vite、OpenCode 与隔离 SQLite。先前浏览器走查中有导航超时，分别单独复跑通过。 [三平台 CI 16/16](https://github.com/zhgqwx-del/ultrawork/actions/runs/47629572009) · [验证包构建](https://github.com/zhgqwx-del/ultrawork/actions/runs/47629585236)
+
+- 两品牌 Universal DMG 各通过摘要、只读挂载、Developer ID、App 与 DMG 公证票据、Gatekeeper 及搬迁签名校验。两个 Info.plist 与宿主、四个侧车的 ARM64 和 x86_64 最低版本均为 13.0。Ultrawork DMG SHA-256 `9db6da7a102f626af7c0c2fa857fb81deb3128da22acc2ed0750047f1e7451bd`，MyWork `369c6ce73d87a6abb1154ae4a32a3fa0c303cff7737d4313add23ba7650125bc`。 [Ultrawork 工件](https://github.com/zhgqwx-del/ultrawork/actions/runs/47629585236/artifacts/15980170421) · [MyWork 工件](https://github.com/zhgqwx-del/ultrawork/actions/runs/47629585236/artifacts/15979507900)
+- Apple Silicon 上启动最终签名 Ultrawork 验证副本，隔离工作区、WebKit 数据和确定性模型。纽约时区要求和同句多时点保留原句并提示。按 Enter 后是零任务、零运行和零 OpenCode 会话。工作日 `09:00` 经按钮创建一条启用任务，账本记录周一至周五和当前模型，运行数保持零。回执打开同一条记录，随后收回测试宿主与四侧车。MyWork 签名包覆盖静态验包。
+- 最终签名 Ultrawork 的四个随包侧车通过真实服务 30 项。固定 ID 覆盖 OpenCode 与 ACP 单 Agent、两类 Team、自定义 OpenCode 后端上的全 ACP Team，创建零立即运行，触发后得到真实执行或委派。空 Team、缺成员、缺 Agent、失效模型均返回 `422`，任务与运行零写入。用官方 `v0.3.16` ACP 写入旧账本，候选保留 schema 11 和历史，回退后可读取两代任务、编辑并运行。所有测试进程回收。
+- Windows 两品牌的真实 NSIS 窗口通过。Ubuntu 22.04 两品牌 DEB 和 Fedora 44 两品牌 RPM 原生复验通过。Windows、Ubuntu 的首页窗口验证按 Enter 零写入，专用按钮只新增一条有效未来任务。三个环境覆盖关窗、一次后台执行、通知、托盘唤回及卸载。 [Windows 窗口](https://github.com/zhgqwx-del/ultrawork/actions/runs/47657689027) · [Ubuntu 窗口](https://github.com/zhgqwx-del/ultrawork/actions/runs/47657685990) · [Fedora 后台](https://github.com/zhgqwx-del/ultrawork/actions/runs/47657679663)
+- 第一轮串联 Windows 验证中，Ultrawork 完成常规 NSIS 启动。`taskkill` 日志确认宿主已停止，部分后代操作失败使聚合退出码为 128。MyWork 托管 runner 失联。探针提交 `3e55a9045cb96502be06b4ad4700c155a4ea6cbd` 保留原诊断，以已验证宿主及四个侧车实际退出和卸载为判据。四个隔离模拟通过。两品牌离线 NSIS 和 MSI 使用同一批工件分别通过安装、启动、进程回收和卸载。Ultrawork MSI 在独立 Windows Server 2022 作业通过。 [首轮 Ultrawork 日志](https://github.com/zhgqwx-del/ultrawork/actions/runs/47629585236/job/146018825617) · [离线 NSIS](https://github.com/zhgqwx-del/ultrawork/actions/runs/47658042510) · [MyWork MSI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47658064700/job/146109034257) · [Ultrawork MSI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47659013707/job/146112008823)
+- 探针提交的三平台 CI 16/16 通过。macOS Node 首轮的既有 SVG 图标测试耗时 6.73 秒，超过 5 秒限时。对同一提交只复跑该作业后通过。 [探针提交 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47658016055/attempts/2)
+
+### 手测清单
+
+1. 在首页输入「每个工作日9点提醒我喝水」，核对周一至周五 09:00 和本机时区。先按 Enter，再点击「创建并启用」。只在点击后出现一条任务和成功回执，「查看任务」打开同一条记录。
+2. 输入「每天9点和17点提醒我喝水」或「创建定时任务：每天9点提醒我喝水（纽约时间）」。确认原句保留，有对应提示，按 Enter 后任务列表和普通会话都没有新增。
+3. 使用已配置模型的工作区，分别选择单 Agent 和有成员的 Team 创建任务。核对回执打开的工作区、执行者、成员和模型，再在运行历史确认对应的实际执行。
