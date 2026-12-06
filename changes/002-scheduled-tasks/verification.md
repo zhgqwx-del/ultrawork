@@ -576,3 +576,11 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 1. 在首页输入「每个工作日9点提醒我喝水」，核对周一至周五 09:00 和本机时区。先按 Enter，再点击「创建并启用」。只在点击后出现一条任务和成功回执，「查看任务」打开同一条记录。
 2. 输入「每天9点和17点提醒我喝水」或「创建定时任务：每天9点提醒我喝水（纽约时间）」。确认原句保留，有对应提示，按 Enter 后任务列表和普通会话都没有新增。
 3. 使用已配置模型的工作区，分别选择单 Agent 和有成员的 Team 创建任务。核对回执打开的工作区、执行者、成员和模型，再在运行历史确认对应的实际执行。
+
+## v0.3.17 收尾与发布门禁
+
+两批创建体验及复核修复在 `d9d2c335c53b9a14f941f8e25a164b2a42c041a7` 的产品版本和 `3e55a9045cb96502be06b4ad4700c155a4ea6cbd` 的独立 Windows 验收探针上取证。准备发布时刷新 `origin/main`，核对基线 `560a55983f2e0c5edf882e196d396693df03c8b7` 已在功能分支历史中。版本准备同步安装包和应用内版本，保留已验收产品逻辑及数据库结构。
+
+在上述待提交版本工作区运行冻结依赖安装、`turbo run typecheck`、桌面 `vitest run`、六个定时服务套件及 `bun test scripts/release-ci.test.ts`，分别通过依赖锁、9 个包、127 个测试文件共 1295 项、50 项及 10 项。文档及需求追踪检查通过。需监听回环端口及检查进程的套件在具备本机权限后复验。Rust 并行运行有一项既有动态端口可用性断言失败，使用 `cargo test --locked --lib -- --test-threads=1` 在同一工作区复跑，201 项通过。
+
+[PR #39 检查](https://github.com/zhgqwx-del/ultrawork/pull/39/checks)记录版本候选的三平台 CI。[发布流水线](https://github.com/zhgqwx-del/ultrawork/actions/workflows/release.yml?query=branch%3Av0.3.17)按合入提交上的版本标签构建验证两个品牌共 12 个安装包，核对大小、SHA-256、macOS Developer ID、公证和最低系统版本后由 [GitHub Release](https://github.com/zhgqwx-del/ultrawork/releases/tag/v0.3.17)提供下载。候选运行证据及实际设备覆盖边界见[复核修复验收](#独立复核后的修复验收)。

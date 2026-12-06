@@ -7,5 +7,6 @@
 | 能力 | 现行规格 |
 | --- | --- |
 | 桌面启动 | [启动就绪与阻断](desktop-startup/spec.md) |
+| 桌面定时任务 | [创建任务](scheduled-task-creation/spec.md) |
 
 项目功能全览见 [Ultrawork 产品需求](../docs/requirements.md)。现行规格随已验收的变更逐步补齐。

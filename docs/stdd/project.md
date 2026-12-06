@@ -13,9 +13,9 @@ Ultrawork 提供桌面 AI Agent 工作环境。用户可在本地工作区与 Op
 | 测试、跨平台约定和合入门禁 | [工程约定](../engineering.md) |
 | 讨论与长期决策 | [讨论索引](../discussions/README.md) · [ADR 索引](../decisions/README.md) |
 
-## 在途业务变更
+## 桌面定时任务
 
-[桌面定时任务](../../changes/002-scheduled-tasks/change.md)按普通聊天能力对齐的方案分切片交付，包含竞品、产品和交互设计、技术方案与验收场景。
+定时任务创建的两批改进已完成实现和验收，交互规则见[现行规格](../../specs/scheduled-task-creation/spec.md)。[变更记录](../../changes/002-scheduled-tasks/change.md)保留分批决策和交付证据。Windows 和 Linux 的设备级休眠恢复沿用[首版延期验收决定](../../changes/002-scheduled-tasks/verification.md#v0316-发行决定)。
 
 ## 首个业务变更
 
