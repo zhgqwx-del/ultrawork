@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { FolderOpen } from "lucide-react"
 import { open } from "@tauri-apps/plugin-dialog"
 import { OPENCODE_DEFAULT_AGENT_ID } from "@agent/connector"
@@ -9,16 +9,43 @@ import { useAgents } from "@/lib/agent-context"
 import { useI18n } from "@/lib/i18n-context"
 import { useWorkspace } from "@/lib/workspace-context"
 import { isAbsolutePath } from "@/lib/path-utils"
-import { parseScheduleSentence } from "@/lib/parse-schedule-sentence"
+import { parseScheduleDraft } from "@/lib/chat-schedule-intent"
+import { canScheduleExecutor } from "@/lib/schedule-validation"
 import { scheduledMode, scheduleTitle, schedulingClient, type DeliveryTarget, type Schedule, type ScheduledJob, type ScheduledMode, type TaskDefinition } from "@/lib/scheduling-client"
+import { scheduleRecurrence } from "./schedule-recurrence"
 
 const inputClass = "block w-full min-w-0 rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 const labelClass = "grid min-w-0 gap-1.5 text-sm font-medium text-foreground"
 const errorClass = "text-sm text-red-700 dark:text-red-400"
 const defaultDelivery = "__conversation__"
 
+type DraftResult = ReturnType<typeof parseScheduleDraft>
+type Recognized = Extract<DraftResult, { ok: true }>
+type Conflicts = Partial<Pick<Recognized, "prompt" | "schedule">>
+type Preview = { schedule: Schedule; version: number } & (
+  | { nextDue: number | null }
+  | { error: "invalid" | "unavailable" | "expired" }
+)
+
 function RequiredLabel({ children }: { children: string }) {
   return <span>{children}<span aria-hidden="true" className="ml-1 text-muted-foreground after:content-['*']" /></span>
+}
+
+function RecognizedConflict({ field, value, onResolve }: {
+  field: keyof Conflicts
+  value: string
+  onResolve: (useRecognized: boolean) => void
+}) {
+  const { t } = useI18n()
+  const labelId = `schedule-${field}-conflict`
+  return <div aria-labelledby={labelId} role="group" className="grid gap-2 rounded-md border border-border p-3 text-sm">
+    <p id={labelId} className="font-medium">{t(field === "prompt" ? "schedule.quickFill.promptConflict" : "schedule.quickFill.scheduleConflict")}</p>
+    <p className="whitespace-pre-wrap break-words">{value}</p>
+    <div className="flex flex-wrap gap-2">
+      <Button type="button" size="sm" variant="outline" onClick={() => onResolve(false)}>{t("schedule.quickFill.keepEdited")}</Button>
+      <Button type="button" size="sm" variant="outline" onClick={() => onResolve(true)}>{t("schedule.quickFill.useRecognized")}</Button>
+    </div>
+  </div>
 }
 
 function scheduleShape(kind: Schedule["kind"], base: Schedule): Schedule {
@@ -33,6 +60,13 @@ function scheduleComplete(schedule: Schedule): boolean {
   if (schedule.kind === "once") return /^\d{4}-\d{2}-\d{2}$/.test(schedule.date)
   if (schedule.kind === "weekly") return schedule.days.length > 0
   return true
+}
+
+function sameSchedule(first: Schedule, second: Schedule): boolean {
+  if (first.time !== second.time || first.timeZone.trim() !== second.timeZone.trim()) return false
+  if (first.kind === "daily") return second.kind === "daily"
+  if (first.kind === "once") return second.kind === "once" && first.date === second.date
+  return second.kind === "weekly" && first.days.length === second.days.length && first.days.every((day) => second.days.includes(day))
 }
 
 function hasValidZone(timeZone: string): boolean {
@@ -54,9 +88,10 @@ export function scheduledTime(instant: number, language: string, timeZone: strin
   }
 }
 
-export function ScheduleEditor({ job, initialDefinition, modes, targets, busy, managed, onCancel, onSave }: {
+export function ScheduleEditor({ job, initialDefinition, initialSentence, modes, targets, busy, managed, onCancel, onSave }: {
   job: ScheduledJob | null
   initialDefinition?: TaskDefinition
+  initialSentence?: string
   modes: readonly ScheduledMode[]
   targets: DeliveryTarget[] | null
   busy: boolean
@@ -73,10 +108,21 @@ export function ScheduleEditor({ job, initialDefinition, modes, targets, busy, m
     schedule: { kind: "daily", time: "09:00", timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" },
   })
   const [modelWorkspace, setModelWorkspace] = useState(() => definition.workspace.trim())
-  const [preview, setPreview] = useState<{ schedule: Schedule; nextDue?: number | null; invalid?: boolean }>()
+  const [preview, setPreview] = useState<Preview>()
+  const [previewVersion, setPreviewVersion] = useState(0)
   const [pickerError, setPickerError] = useState(false)
-  const [sentence, setSentence] = useState("")
-  const [sentenceInvalid, setSentenceInvalid] = useState(false)
+  const [manual, setManual] = useState(Boolean(job || (initialDefinition && !initialSentence)))
+  const [showDetails, setShowDetails] = useState(false)
+  const [sentence, setSentence] = useState(initialSentence ?? "")
+  const [result, setResult] = useState<DraftResult | undefined>(() =>
+    initialSentence ? parseScheduleDraft(initialSentence, definition.schedule.timeZone) : undefined)
+  const [recognized, setRecognized] = useState<Recognized | undefined>(() =>
+    initialDefinition && initialSentence ? { ok: true, prompt: initialDefinition.prompt, schedule: initialDefinition.schedule } : undefined)
+  const [manualFields, setManualFields] = useState({ title: false, prompt: false, schedule: false })
+  const [conflicts, setConflicts] = useState<Conflicts>({})
+  const [composing, setComposing] = useState(false)
+  const sentenceInput = useRef<HTMLTextAreaElement>(null)
+  const titleInput = useRef<HTMLInputElement>(null)
   const { schedule, mode, agentId } = definition
   const workspace = definition.workspace.trim()
   const model = modelWorkspace === workspace ? definition.model : undefined
@@ -84,34 +130,70 @@ export function ScheduleEditor({ job, initialDefinition, modes, targets, busy, m
   const openCode = { id: OPENCODE_DEFAULT_AGENT_ID, name: "OpenCode" }
   const roster = managed ? [openCode, ...external] : external
   const modeName = scheduledMode(definition)
-  const ready = modes.includes(modeName) && (agentId === OPENCODE_DEFAULT_AGENT_ID || external.some((agent) => agent.id === agentId)) &&
-    (mode.kind === "single" ||
-      roster.some((agent) => agent.id === agentId) && mode.memberIds.length > 0 && mode.memberIds.every((id) => roster.some((agent) => agent.id === id)))
-  const currentPreview = preview?.schedule === schedule ? preview : undefined
+  const ready = canScheduleExecutor(definition, { agents, modes, managed })
+  const currentPreview = preview?.schedule === schedule && preview.version === previewVersion ? preview : undefined
+  const nextDue = currentPreview && "nextDue" in currentPreview ? currentPreview.nextDue : undefined
+  const previewError = currentPreview && "error" in currentPreview ? currentPreview.error : undefined
   const validZone = hasValidZone(schedule.timeZone)
   const validWorkspace = isAbsolutePath(workspace) && !workspace.includes("\0")
   const invalidWorkspace = !!definition.workspace && !validWorkspace
   const invalidZone = !!schedule.timeZone.trim() && !validZone
   const noTeamMembers = mode.kind === "team" && mode.memberIds.length === 0
   const deliveryAvailable = !definition.deliveryTargetId || targets?.some(({ id }) => id === definition.deliveryTargetId) === true
-  const canSave = ready && !!definition.title.trim() && !!definition.prompt.trim() && validWorkspace && validZone &&
-    scheduleComplete(schedule) && currentPreview?.invalid !== true && deliveryAvailable
+  const showFields = manual || Boolean(recognized)
+  const fieldsExpanded = manual || showDetails
+  const usableInput = manual || (result?.ok === true && !composing && !conflicts.prompt && !conflicts.schedule)
+  const previewable = validZone && scheduleComplete(schedule) &&
+    (manual || (result?.ok === true && !composing && !conflicts.schedule))
+  const canSave = usableInput && ready && !!definition.title.trim() && !!definition.prompt.trim() && validWorkspace && validZone &&
+    scheduleComplete(schedule) && previewError !== "invalid" && deliveryAvailable
+  const canEnable = canSave && typeof nextDue === "number" && nextDue > Date.now()
+  const sentenceIssue = !composing && result && !result.ok
+    ? t(result.reason === "pattern" ? "schedule.quickFill.invalid" : `schedule.quickFill.${result.reason}`)
+    : undefined
+
+  useLayoutEffect(() => {
+    (manual ? titleInput : sentenceInput).current?.focus({ preventScroll: true })
+  }, [manual])
 
   function update(updates: Partial<TaskDefinition>) {
     setDefinition((value) => ({ ...value, ...updates }))
   }
 
+  function editSchedule(value: Schedule) {
+    setManualFields((fields) => ({ ...fields, schedule: true }))
+    if (!sameSchedule(schedule, value) || schedule.timeZone !== value.timeZone) update({ schedule: value })
+  }
+
   useEffect(() => {
-    if (!scheduleComplete(schedule) || !validZone) return
+    if (!previewable) return
     let cancelled = false
     const timer = setTimeout(() => {
       void schedulingClient.preview({ ...schedule, timeZone: schedule.timeZone.trim() }).then(
-        ({ nextDue }) => { if (!cancelled) setPreview({ schedule, nextDue }) },
-        (error: unknown) => { if (!cancelled) setPreview({ schedule, invalid: error === "invalid_schedule" }) },
+        ({ nextDue }) => {
+          if (cancelled) return
+          if (nextDue === null || (Number.isFinite(nextDue) && nextDue > Date.now())) {
+            setPreview({ schedule, version: previewVersion, nextDue })
+          } else {
+            setPreview({ schedule, version: previewVersion, error: "expired" })
+          }
+        },
+        (error: unknown) => {
+          if (!cancelled) setPreview({ schedule, version: previewVersion, error: error === "invalid_schedule" ? "invalid" : "unavailable" })
+        },
       )
     }, 200)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [schedule, validZone])
+  }, [schedule, previewable, previewVersion])
+
+  useEffect(() => {
+    if (!previewable || typeof nextDue !== "number") return
+    // Long one-time schedules can exceed the maximum delay supported by browsers.
+    const delay = nextDue - Date.now()
+    if (delay < 0 || delay > 2_147_483_647) return
+    const timer = setTimeout(() => setPreviewVersion((version) => version + 1), delay)
+    return () => clearTimeout(timer)
+  }, [nextDue, previewable])
 
   async function pickWorkspace() {
     setPickerError(false)
@@ -123,22 +205,43 @@ export function ScheduleEditor({ job, initialDefinition, modes, targets, busy, m
     }
   }
 
-  function fillFromSentence() {
-    if (!sentence.trim()) return
-    const draft = validZone ? parseScheduleSentence(sentence, schedule.timeZone.trim()) : null
-    setSentenceInvalid(!draft)
-    if (draft) {
-      setDefinition((value) => ({
-        ...value,
-        ...draft,
-        title: value.title.trim() || scheduleTitle(draft.prompt),
-      }))
+  function recognizeSentence(text: string) {
+    const draft = text.trim() ? parseScheduleDraft(text, schedule.timeZone.trim()) : undefined
+    setResult(draft)
+    if (!draft?.ok) return
+
+    const promptChanged = draft.prompt !== recognized?.prompt
+    const scheduleChanged = !recognized || !sameSchedule(draft.schedule, recognized.schedule)
+    const promptConflict = manualFields.prompt && draft.prompt !== definition.prompt && (promptChanged || !!conflicts.prompt)
+    const scheduleConflict = manualFields.schedule && !sameSchedule(draft.schedule, schedule) && (scheduleChanged || !!conflicts.schedule)
+    setConflicts({ prompt: promptConflict ? draft.prompt : undefined, schedule: scheduleConflict ? draft.schedule : undefined })
+    setRecognized(draft)
+    const prompt = manualFields.prompt ? definition.prompt : draft.prompt
+    update({
+      title: manualFields.title ? definition.title : scheduleTitle(prompt),
+      prompt,
+      schedule: manualFields.schedule || sameSchedule(draft.schedule, schedule) ? schedule : draft.schedule,
+    })
+  }
+
+  function resolveConflict(field: keyof Conflicts, useRecognized: boolean) {
+    if (useRecognized && field === "prompt" && conflicts.prompt) {
+      update({ prompt: conflicts.prompt, ...(!manualFields.title && { title: scheduleTitle(conflicts.prompt) }) })
     }
+    if (useRecognized && field === "schedule" && conflicts.schedule) update({ schedule: conflicts.schedule })
+    setConflicts((current) => ({ ...current, [field]: undefined }))
+    if (useRecognized) setManualFields((fields) => ({ ...fields, [field]: false }))
   }
 
   function save(action: "save" | "enable" | "test") {
     if (!canSave || busy) return
-    if ((action === "enable" || job?.enabled) && currentPreview?.nextDue === null) return
+    if (action === "enable" || job?.enabled) {
+      if (typeof nextDue !== "number") return
+      if (nextDue <= Date.now()) {
+        setPreviewVersion((version) => version + 1)
+        return
+      }
+    }
     const { title, prompt, deliveryTargetId, attachmentIds } = definition
     onSave({ title: title.trim(), prompt, workspace, agentId, mode,
       schedule: { ...schedule, timeZone: schedule.timeZone.trim() },
@@ -148,162 +251,198 @@ export function ScheduleEditor({ job, initialDefinition, modes, targets, busy, m
 
   return (
     <form aria-labelledby="schedule-editor-heading" className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background"
-      onSubmit={(event) => { event.preventDefault(); save("save") }}>
+      onSubmit={(event) => { event.preventDefault(); if (!composing) save("save") }}>
       <div className="@container min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
         <h2 id="schedule-editor-heading" className="mb-4 text-lg font-semibold">{t(job ? "schedule.edit" : "schedule.create")}</h2>
         <fieldset disabled={busy} className="grid min-w-0 gap-5">
           <section aria-labelledby="schedule-content-heading" className="grid min-w-0 gap-3">
             <h3 id="schedule-content-heading" className="text-base font-semibold">{t("schedule.section.content")}</h3>
-            {!job && <div className="grid gap-2 rounded-lg border border-border bg-muted/30 p-3">
+            {!job && (manual ? (
+              <Button type="button" variant="outline" className="justify-self-start" onClick={() => {
+                setManual(false)
+                recognizeSentence(sentence)
+              }}>{t("schedule.quickFill.label")}</Button>
+            ) : <div className="grid gap-2 rounded-lg border border-border bg-muted/30 p-3">
               <label className={labelClass} htmlFor="schedule-sentence">{t("schedule.quickFill.label")}</label>
-              <div className="flex flex-wrap gap-2">
-                <input id="schedule-sentence" type="text" className={`${inputClass} flex-[1_1_12rem]`}
+              <div className="flex flex-wrap items-start gap-2">
+                <textarea ref={sentenceInput} id="schedule-sentence" rows={2} className={`${inputClass} flex-[1_1_12rem] resize-y`}
                   placeholder={t("schedule.quickFill.example")} value={sentence} maxLength={32_000}
-                  aria-invalid={sentenceInvalid} aria-describedby={sentenceInvalid ? "schedule-sentence-error" : undefined}
-                  onChange={(event) => { setSentence(event.target.value); setSentenceInvalid(false) }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                      event.preventDefault()
-                      fillFromSentence()
-                    }
+                  aria-invalid={sentenceIssue ? true : undefined} aria-describedby={sentenceIssue ? "schedule-sentence-error" : undefined}
+                  onChange={(event) => {
+                    const text = event.target.value
+                    setSentence(text)
+                    if (!composing) recognizeSentence(text)
+                  }}
+                  onCompositionStart={() => setComposing(true)}
+                  onCompositionEnd={(event) => {
+                    setComposing(false)
+                    setSentence(event.currentTarget.value)
+                    recognizeSentence(event.currentTarget.value)
                   }} />
-                <Button type="button" variant="outline" disabled={!sentence.trim()} onClick={fillFromSentence}>
-                  {t("schedule.quickFill.apply")}
-                </Button>
+                <Button type="button" variant="outline" onClick={() => setManual(true)}>{t("schedule.quickFill.manual")}</Button>
               </div>
-              {sentenceInvalid && <p id="schedule-sentence-error" role="alert" className={errorClass}>
-                {t("schedule.quickFill.invalid")}
-              </p>}
-            </div>}
-            <label className={labelClass}>
-              <RequiredLabel>{t("schedule.name")}</RequiredLabel>
-              <input id="schedule-task-name" className={inputClass} value={definition.title} required maxLength={256}
-                onChange={(event) => update({ title: event.target.value })} />
-            </label>
-            <label className={labelClass}>
-              <RequiredLabel>{t("schedule.prompt")}</RequiredLabel>
-              <textarea className={`${inputClass} min-h-24 resize-y`} value={definition.prompt} required maxLength={32_000}
-                onChange={(event) => update({ prompt: event.target.value })} />
-            </label>
+              {sentenceIssue && <p id="schedule-sentence-error" role="alert" className={errorClass}>{sentenceIssue}</p>}
+            </div>)}
+            {showFields && <>
+              <label className={labelClass}>
+                <RequiredLabel>{t("schedule.name")}</RequiredLabel>
+                <input ref={titleInput} id="schedule-task-name" className={inputClass} value={definition.title} required maxLength={256}
+                  onChange={(event) => {
+                    setManualFields((fields) => ({ ...fields, title: true }))
+                    update({ title: event.target.value })
+                  }} />
+              </label>
+              <label className={labelClass}>
+                <RequiredLabel>{t("schedule.prompt")}</RequiredLabel>
+                <textarea className={`${inputClass} min-h-24 resize-y`} value={definition.prompt} required maxLength={32_000}
+                  onChange={(event) => {
+                    setManualFields((fields) => ({ ...fields, prompt: true }))
+                    update({ prompt: event.target.value })
+                  }} />
+              </label>
+              {!manual && result?.ok && conflicts.prompt &&
+                <RecognizedConflict field="prompt" value={conflicts.prompt} onResolve={(useRecognized) => resolveConflict("prompt", useRecognized)} />}
+            </>}
           </section>
-          <section aria-labelledby="schedule-plan-heading" className="grid min-w-0 gap-3 border-t border-border pt-4">
+          {showFields && <section aria-labelledby="schedule-plan-heading" className="grid min-w-0 gap-3 border-t border-border pt-4">
             <h3 id="schedule-plan-heading" className="text-base font-semibold">{t("schedule.section.plan")}</h3>
-            <div className="grid gap-1.5">
-              <label htmlFor="schedule-workspace" className={labelClass}><RequiredLabel>{t("schedule.workspace")}</RequiredLabel></label>
-              <div className="flex gap-2">
-                <input id="schedule-workspace" className={inputClass} value={definition.workspace} list="schedule-workspaces" required maxLength={4096}
-                  aria-invalid={invalidWorkspace || undefined} aria-describedby={invalidWorkspace ? "schedule-workspace-error" : undefined}
-                  onChange={(event) => update({ workspace: event.target.value })} />
-                <Button type="button" variant="outline" onClick={() => void pickWorkspace()}><FolderOpen />{t("schedule.browse")}</Button>
-              </div>
-              <datalist id="schedule-workspaces">{recentPaths.map((path) => <option value={path} key={path} />)}</datalist>
-              {pickerError && <p role="alert" className={errorClass}>{t("schedule.reason.workspace_unavailable")}</p>}
-              {invalidWorkspace && <p id="schedule-workspace-error" role="alert" className={errorClass}>{t("schedule.absolutePath")}</p>}
-            </div>
-            <div className="grid grid-cols-1 gap-3 @min-[30rem]:grid-cols-2">
-              <div className={labelClass}>
-                <span id="schedule-agent-label">{t("schedule.executor")}</span>
-                <Select value={modeName === "team" ? "__team__" : agentId} onValueChange={(id) => {
-                  if (id === "__team__" && roster[0]) update({ agentId: roster[0].id, mode: { kind: "team", memberIds: [] } })
-                  else update({ agentId: id, mode: { kind: "single" }, ...(id !== OPENCODE_DEFAULT_AGENT_ID && { model: undefined }) })
-                }}>
-                  <SelectTrigger aria-labelledby="schedule-agent-label"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={OPENCODE_DEFAULT_AGENT_ID} disabled={!modes.includes("opencode")}>OpenCode</SelectItem>
-                    {external.map((agent) => <SelectItem key={agent.id} value={agent.id} disabled={!modes.includes("external")}>{agent.name}</SelectItem>)}
-                    <SelectItem value="__team__" disabled={!modes.includes("team") || !roster.length}>{t("home.mode.team")}</SelectItem>
-                    {modeName === "external" && !external.some((agent) => agent.id === agentId) &&
-                      <SelectItem value={agentId} disabled>{t("schedule.executorUnavailable")}</SelectItem>}
-                  </SelectContent>
-                </Select>
-                {(!modes.includes("external") || !modes.includes("team")) &&
-                  <span className="text-xs font-normal text-muted-foreground">{t("schedule.modesHint")}</span>}
-              </div>
-              {agentId === OPENCODE_DEFAULT_AGENT_ID && (
-                <div className={labelClass}>
-                  {t("schedule.model")}
-                  <div className="flex flex-wrap items-center gap-1">
-                    {!model && <span className="text-xs font-normal text-muted-foreground">{t("schedule.defaultModel")}</span>}
-                    <ModelSelector workspace={validWorkspace ? workspace : null} currentModel={model ?? ""} onModelChange={(model) => {
-                      setModelWorkspace(workspace)
-                      update({ model })
-                    }} />
-                    {model && <Button type="button" variant="ghost" size="sm" onClick={() => update({ model: undefined })}>{t("schedule.defaultModel")}</Button>}
-                  </div>
+            {!manual && <>
+              {result?.ok && !composing && scheduleComplete(schedule) && <p className="break-words text-sm">
+                {schedule.kind === "weekly" && schedule.days.length === 5 && schedule.days.every((day) => day >= 1 && day <= 5)
+                  ? t("schedule.quickFill.weekdays", { time: schedule.time })
+                  : scheduleRecurrence(schedule, language, t)} · {schedule.timeZone.trim()}
+              </p>}
+              <Button type="button" variant="outline" className="justify-self-start" aria-expanded={showDetails} aria-controls="schedule-settings"
+                onClick={() => setShowDetails((visible) => !visible)}>{t("schedule.quickFill.details")}</Button>
+              {result?.ok && conflicts.schedule && <RecognizedConflict field="schedule"
+                value={`${scheduleRecurrence(conflicts.schedule, language, t)} · ${conflicts.schedule.timeZone}`}
+                onResolve={(useRecognized) => resolveConflict("schedule", useRecognized)} />}
+            </>}
+            <div id="schedule-settings" hidden={!fieldsExpanded} className={fieldsExpanded ? "grid min-w-0 gap-3" : undefined}>
+              <div className="grid gap-1.5">
+                <label htmlFor="schedule-workspace" className={labelClass}><RequiredLabel>{t("schedule.workspace")}</RequiredLabel></label>
+                <div className="flex gap-2">
+                  <input id="schedule-workspace" className={inputClass} value={definition.workspace} list="schedule-workspaces" required maxLength={4096}
+                    aria-invalid={invalidWorkspace || undefined} aria-describedby={invalidWorkspace ? "schedule-workspace-error" : undefined}
+                    onChange={(event) => update({ workspace: event.target.value })} />
+                  <Button type="button" variant="outline" onClick={() => void pickWorkspace()}><FolderOpen />{t("schedule.browse")}</Button>
                 </div>
-              )}
-            </div>
-            {mode.kind === "team" && (
-              <div className="grid gap-3 rounded-lg border border-border p-3 @min-[36rem]:grid-cols-2">
+                <datalist id="schedule-workspaces">{recentPaths.map((path) => <option value={path} key={path} />)}</datalist>
+                {pickerError && <p role="alert" className={errorClass}>{t("schedule.reason.workspace_unavailable")}</p>}
+                {invalidWorkspace && <p id="schedule-workspace-error" role="alert" className={errorClass}>{t("schedule.absolutePath")}</p>}
+              </div>
+              <div className="grid grid-cols-1 gap-3 @min-[30rem]:grid-cols-2">
                 <div className={labelClass}>
-                  <span id="schedule-leader-label">{t("schedule.leader")}</span>
-                  <Select value={agentId} onValueChange={(id) => update({ agentId: id, ...(id !== OPENCODE_DEFAULT_AGENT_ID && { model: undefined }) })}>
-                    <SelectTrigger aria-labelledby="schedule-leader-label"><SelectValue /></SelectTrigger>
+                  <span id="schedule-agent-label">{t("schedule.executor")}</span>
+                  <Select value={modeName === "team" ? "__team__" : agentId} onValueChange={(id) => {
+                    if (id === "__team__" && roster[0]) update({ agentId: roster[0].id, mode: { kind: "team", memberIds: [] } })
+                    else update({ agentId: id, mode: { kind: "single" }, ...(id !== OPENCODE_DEFAULT_AGENT_ID && { model: undefined }) })
+                  }}>
+                    <SelectTrigger aria-labelledby="schedule-agent-label"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {roster.map((agent) => <SelectItem key={agent.id} value={agent.id}>{agent.name}</SelectItem>)}
-                      {!roster.some((agent) => agent.id === agentId) && <SelectItem value={agentId} disabled>{t("schedule.executorUnavailable")}</SelectItem>}
+                      <SelectItem value={OPENCODE_DEFAULT_AGENT_ID} disabled={!modes.includes("opencode")}>OpenCode</SelectItem>
+                      {external.map((agent) => <SelectItem key={agent.id} value={agent.id} disabled={!modes.includes("external")}>{agent.name}</SelectItem>)}
+                      <SelectItem value="__team__" disabled={!modes.includes("team") || !roster.length}>{t("home.mode.team")}</SelectItem>
+                      {modeName === "external" && !external.some((agent) => agent.id === agentId) &&
+                        <SelectItem value={agentId} disabled>{t("schedule.executorUnavailable")}</SelectItem>}
                     </SelectContent>
                   </Select>
+                  {(!modes.includes("external") || !modes.includes("team")) &&
+                    <span className="text-xs font-normal text-muted-foreground">{t("schedule.modesHint")}</span>}
                 </div>
-                <fieldset className="flex min-w-0 flex-wrap gap-3" aria-describedby={noTeamMembers ? "schedule-team-members-error" : undefined}>
-                  <legend className="mb-2 text-sm font-medium"><RequiredLabel>{t("schedule.members")}</RequiredLabel></legend>
-                  {[...roster, ...mode.memberIds.filter((id) => !roster.some((agent) => agent.id === id))
-                    .map((id) => ({ id, name: `${t("schedule.executorUnavailable")} (${id})` }))].map((agent) => (
-                    <label key={agent.id} className="flex items-center gap-1.5 text-sm">
-                      <input type="checkbox" checked={mode.memberIds.includes(agent.id)} onChange={(event) => update({
-                        mode: { kind: "team", memberIds: event.target.checked ? [...mode.memberIds, agent.id] : mode.memberIds.filter((id) => id !== agent.id) },
+                {agentId === OPENCODE_DEFAULT_AGENT_ID && (
+                  <div className={labelClass}>
+                    {t("schedule.model")}
+                    <div className="flex flex-wrap items-center gap-1">
+                      {!model && <span className="text-xs font-normal text-muted-foreground">{t("schedule.defaultModel")}</span>}
+                      <ModelSelector workspace={validWorkspace ? workspace : null} currentModel={model ?? ""} onModelChange={(model) => {
+                        setModelWorkspace(workspace)
+                        update({ model })
+                      }} />
+                      {model && <Button type="button" variant="ghost" size="sm" onClick={() => update({ model: undefined })}>{t("schedule.defaultModel")}</Button>}
+                    </div>
+                  </div>
+                )}
+              </div>
+              {mode.kind === "team" && (
+                <div className="grid gap-3 rounded-lg border border-border p-3 @min-[36rem]:grid-cols-2">
+                  <div className={labelClass}>
+                    <span id="schedule-leader-label">{t("schedule.leader")}</span>
+                    <Select value={agentId} onValueChange={(id) => update({ agentId: id, ...(id !== OPENCODE_DEFAULT_AGENT_ID && { model: undefined }) })}>
+                      <SelectTrigger aria-labelledby="schedule-leader-label"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {roster.map((agent) => <SelectItem key={agent.id} value={agent.id}>{agent.name}</SelectItem>)}
+                        {!roster.some((agent) => agent.id === agentId) && <SelectItem value={agentId} disabled>{t("schedule.executorUnavailable")}</SelectItem>}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <fieldset className="flex min-w-0 flex-wrap gap-3" aria-describedby={noTeamMembers ? "schedule-team-members-error" : undefined}>
+                    <legend className="mb-2 text-sm font-medium"><RequiredLabel>{t("schedule.members")}</RequiredLabel></legend>
+                    {[...roster, ...mode.memberIds.filter((id) => !roster.some((agent) => agent.id === id))
+                      .map((id) => ({ id, name: `${t("schedule.executorUnavailable")} (${id})` }))].map((agent) => (
+                      <label key={agent.id} className="flex items-center gap-1.5 text-sm">
+                        <input type="checkbox" checked={mode.memberIds.includes(agent.id)} onChange={(event) => update({
+                          mode: { kind: "team", memberIds: event.target.checked ? [...mode.memberIds, agent.id] : mode.memberIds.filter((id) => id !== agent.id) },
+                        })} />
+                        {agent.name}
+                      </label>
+                    ))}
+                    {noTeamMembers && <p id="schedule-team-members-error" className="basis-full text-xs text-muted-foreground">{t("schedule.teamMembersRequired")}</p>}
+                    {!managed && <p className="basis-full text-xs text-muted-foreground">{t("schedule.customTeamHint")}</p>}
+                  </fieldset>
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 @sm:grid-cols-2 @min-[36rem]:grid-cols-3">
+                <div className={labelClass}>
+                  <span id="schedule-frequency-label">{t("schedule.frequency")}</span>
+                  <Select value={schedule.kind} onValueChange={(kind: Schedule["kind"]) => editSchedule(scheduleShape(kind, schedule))}>
+                    <SelectTrigger aria-labelledby="schedule-frequency-label"><SelectValue /></SelectTrigger>
+                    <SelectContent>{(["once", "daily", "weekly"] as const).map((kind) => <SelectItem value={kind} key={kind}>{t(`schedule.${kind}`)}</SelectItem>)}</SelectContent>
+                  </Select>
+                </div>
+                <label className={labelClass}><RequiredLabel>{t("schedule.time")}</RequiredLabel>
+                  <input type="time" className={inputClass} value={schedule.time} required onChange={(event) => editSchedule({ ...schedule, time: event.target.value })} />
+                </label>
+                <div className="grid min-w-0 gap-1.5 @sm:col-span-2 @min-[36rem]:col-span-1">
+                  <label htmlFor="schedule-time-zone" className={labelClass}><RequiredLabel>{t("schedule.timeZone")}</RequiredLabel></label>
+                  <input id="schedule-time-zone" className={inputClass} value={schedule.timeZone} required maxLength={128}
+                    aria-invalid={invalidZone || undefined} aria-describedby={invalidZone ? "schedule-time-zone-error" : undefined}
+                    onChange={(event) => editSchedule({ ...schedule, timeZone: event.target.value })} />
+                  {invalidZone && <p id="schedule-time-zone-error" role="alert" className={errorClass}>{t("schedule.invalidTimeZone")}</p>}
+                </div>
+              </div>
+              {schedule.kind === "once" && <label className={labelClass}><RequiredLabel>{t("schedule.date")}</RequiredLabel>
+                <input type="date" className={inputClass} value={schedule.date} required onChange={(event) => editSchedule({ ...schedule, date: event.target.value })} />
+              </label>}
+              {schedule.kind === "weekly" && (
+                <fieldset className="flex min-w-0 flex-wrap gap-2" aria-describedby={!schedule.days.length ? "schedule-days-error" : undefined}>
+                  <legend className="mb-2 text-sm font-medium"><RequiredLabel>{t("schedule.days")}</RequiredLabel></legend>
+                  {Array.from({ length: 7 }, (_, day) => (
+                    <label key={day} className="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-sm">
+                      <input type="checkbox" checked={schedule.days.includes(day)} onChange={(event) => editSchedule({
+                        ...schedule, days: event.target.checked ? [...schedule.days, day].sort() : schedule.days.filter((value) => value !== day),
                       })} />
-                      {agent.name}
+                      {new Intl.DateTimeFormat(language, { weekday: "short", timeZone: "UTC" }).format(Date.UTC(2023, 0, 1 + day))}
                     </label>
                   ))}
-                  {noTeamMembers && <p id="schedule-team-members-error" className="basis-full text-xs text-muted-foreground">{t("schedule.teamMembersRequired")}</p>}
-                  {!managed && <p className="basis-full text-xs text-muted-foreground">{t("schedule.customTeamHint")}</p>}
+                  {!schedule.days.length && <p id="schedule-days-error" className="basis-full text-xs text-muted-foreground">{t("schedule.weekdaysRequired")}</p>}
                 </fieldset>
-              </div>
-            )}
-            <div className="grid grid-cols-1 gap-3 @sm:grid-cols-2 @min-[36rem]:grid-cols-3">
-              <div className={labelClass}>
-                <span id="schedule-frequency-label">{t("schedule.frequency")}</span>
-                <Select value={schedule.kind} onValueChange={(kind: Schedule["kind"]) => update({ schedule: scheduleShape(kind, schedule) })}>
-                  <SelectTrigger aria-labelledby="schedule-frequency-label"><SelectValue /></SelectTrigger>
-                  <SelectContent>{(["once", "daily", "weekly"] as const).map((kind) => <SelectItem value={kind} key={kind}>{t(`schedule.${kind}`)}</SelectItem>)}</SelectContent>
-                </Select>
-              </div>
-              <label className={labelClass}><RequiredLabel>{t("schedule.time")}</RequiredLabel>
-                <input type="time" className={inputClass} value={schedule.time} required onChange={(event) => update({ schedule: { ...schedule, time: event.target.value } })} />
-              </label>
-              <div className="grid min-w-0 gap-1.5 @sm:col-span-2 @min-[36rem]:col-span-1">
-                <label htmlFor="schedule-time-zone" className={labelClass}><RequiredLabel>{t("schedule.timeZone")}</RequiredLabel></label>
-                <input id="schedule-time-zone" className={inputClass} value={schedule.timeZone} required maxLength={128}
-                  aria-invalid={invalidZone || undefined} aria-describedby={invalidZone ? "schedule-time-zone-error" : undefined}
-                  onChange={(event) => update({ schedule: { ...schedule, timeZone: event.target.value } })} />
-                {invalidZone && <p id="schedule-time-zone-error" role="alert" className={errorClass}>{t("schedule.invalidTimeZone")}</p>}
-              </div>
+              )}
             </div>
-            {schedule.kind === "once" && <label className={labelClass}><RequiredLabel>{t("schedule.date")}</RequiredLabel>
-              <input type="date" className={inputClass} value={schedule.date} required onChange={(event) => update({ schedule: { ...schedule, date: event.target.value } })} />
-            </label>}
-            {schedule.kind === "weekly" && (
-              <fieldset className="flex min-w-0 flex-wrap gap-2" aria-describedby={!schedule.days.length ? "schedule-days-error" : undefined}>
-                <legend className="mb-2 text-sm font-medium"><RequiredLabel>{t("schedule.days")}</RequiredLabel></legend>
-                {Array.from({ length: 7 }, (_, day) => (
-                  <label key={day} className="flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-sm">
-                    <input type="checkbox" checked={schedule.days.includes(day)} onChange={(event) => update({ schedule: {
-                      ...schedule, days: event.target.checked ? [...schedule.days, day].sort() : schedule.days.filter((value) => value !== day),
-                    } })} />
-                    {new Intl.DateTimeFormat(language, { weekday: "short", timeZone: "UTC" }).format(Date.UTC(2023, 0, 1 + day))}
-                  </label>
-                ))}
-                {!schedule.days.length && <p id="schedule-days-error" className="basis-full text-xs text-muted-foreground">{t("schedule.weekdaysRequired")}</p>}
-              </fieldset>
-            )}
-            {!invalidZone && <p aria-live="polite" className={currentPreview?.invalid ? errorClass : "text-sm text-muted-foreground"}>
-              {currentPreview?.invalid ? t("schedule.reason.invalid_schedule") : currentPreview?.nextDue === null ? t("schedule.noUpcoming") :
-                currentPreview?.nextDue ? `${t("schedule.nextRun")} · ${scheduledTime(currentPreview.nextDue, language, schedule.timeZone.trim())}` : t("schedule.previewHint")}
+            {!invalidZone && (manual || previewable) && <p aria-live="polite" className={previewError ? errorClass : "text-sm text-muted-foreground"}>
+              {previewError === "invalid" ? t("schedule.reason.invalid_schedule") :
+                previewError ? t("schedule.quickFill.previewUnavailable") :
+                  nextDue === null ? t("schedule.noUpcoming") :
+                    nextDue ? `${t("schedule.nextRun")} · ${scheduledTime(nextDue, language, schedule.timeZone.trim())}` :
+                      t(previewable ? "schedule.quickFill.previewPending" : "schedule.previewHint")}
             </p>}
+            {previewable && (previewError === "unavailable" || previewError === "expired") &&
+              <Button type="button" variant="outline" className="justify-self-start" onClick={() => setPreviewVersion((version) => version + 1)}>
+                {t("schedule.quickFill.retryPreview")}
+              </Button>}
             <p className="text-xs text-muted-foreground">{t("schedule.executionNotice")}</p>
-          </section>
-          {(targets || definition.deliveryTargetId) && <section aria-labelledby="schedule-delivery-heading" className="grid min-w-0 gap-3 border-t border-border pt-4">
+          </section>}
+          {showFields && fieldsExpanded && (targets || definition.deliveryTargetId) && <section aria-labelledby="schedule-delivery-heading" className="grid min-w-0 gap-3 border-t border-border pt-4">
             <h3 id="schedule-delivery-heading" className="text-base font-semibold">{t("schedule.section.delivery")}</h3>
             <div className={labelClass}>
               <span id="schedule-delivery-label">{t("schedule.deliveryTarget")}</span>
@@ -327,10 +466,10 @@ export function ScheduleEditor({ job, initialDefinition, modes, targets, busy, m
       <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border px-4 py-3 sm:px-5">
         <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>{t("schedule.cancel")}</Button>
         {!job?.enabled && <Button type="button" variant="outline" onClick={() => save("test")} disabled={!canSave || busy}>{t("schedule.test")}</Button>}
-        <Button type="submit" variant={job?.enabled ? "default" : "outline"} disabled={!canSave || busy || (job?.enabled && currentPreview?.nextDue === null)}>
+        <Button type="submit" variant={job?.enabled ? "default" : "outline"} disabled={busy || !(job?.enabled ? canEnable : canSave)}>
           {t(job?.enabled ? "schedule.save" : "schedule.draft")}
         </Button>
-        {!job?.enabled && <Button type="button" onClick={() => save("enable")} disabled={!canSave || busy || currentPreview?.nextDue === null}>{t("schedule.enable")}</Button>}
+        {!job?.enabled && <Button type="button" onClick={() => save("enable")} disabled={!canEnable || busy}>{t("schedule.enable")}</Button>}
       </div>
     </form>
   )

@@ -14,13 +14,14 @@ import {
 } from "./opencode-profile"
 import { observeOpenCodeRun, type EngineTiming, type RunObservation } from "./observe-opencode-run"
 import { managedEngineExited, managedEngineGeneration } from "./managed-engine"
-import { prepareOpenCodeTurn } from "./prepare-opencode-turn"
+import { OpenCodePreparationError, prepareOpenCodeTurn, validatePreparedProfile, validateScheduledOpenCodeConfiguration } from "./prepare-opencode-turn"
 import { createScheduledDelivery, type ScheduledDelivery } from "./schedule-delivery"
-import { ScheduleStore, ScheduleStoreError, type JobVersion, type RunStopReason, type ScheduledRun, type TaskDefinition } from "./schedule-store"
+import { ScheduleStore, ScheduleStoreError, validateScheduleNextTime, type JobVersion, type RunStopReason, type ScheduleCreationReceipt, type ScheduledRun, type TaskDefinition } from "./schedule-store"
 import { startDueRun, TaskBackendUnboundError, type PreparedTurn } from "./start-due-run"
 
 type ScheduleMode = "opencode" | "external" | "team"
-type SchedulerStatus = { state: "ready" | "unavailable"; reason?: string; supportedModes?: ScheduleMode[] }
+type SchedulerStatus = { state: "ready" | "unavailable"; reason?: string; supportedModes?: ScheduleMode[]; supportsCreationId?: true }
+type SubmittedDefinition = Omit<TaskDefinition, "backendIdentity"> & { backendIdentity?: unknown }
 type ChatBackends = ReturnType<typeof createScheduledChatBackends>
 
 function taskMode(definition: Pick<TaskDefinition, "mode" | "agentId">): ScheduleMode {
@@ -58,6 +59,7 @@ interface Dependencies {
     revalidate?: () => ResolvedOpenCodeProfile,
   ): Promise<PreparedTurn>
   reconcile(run: ScheduledRun): Promise<RunObservation | undefined>
+  hasConfiguredAgent?(id: string): boolean
   canStopSubmitted?(run: ScheduledRun): boolean
   canConfirmInterruption?(run: ScheduledRun): Promise<boolean>
   stopSubmitted?(run: ScheduledRun): Promise<"requested" | "not_active" | "conflict">
@@ -103,7 +105,7 @@ export class ScheduleService {
     const reason = this.closing ? "scheduler_unavailable"
       : this.storageIssue ? "storage_unavailable"
       : this.dependencies.availabilityIssue()
-    const status: SchedulerStatus = reason ? { state: "unavailable", reason } : { state: "ready" }
+    const status: SchedulerStatus = reason ? { state: "unavailable", reason } : { state: "ready", supportsCreationId: true }
     if (this.dependencies.supportedModes) status.supportedModes = this.dependencies.supportedModes
     return status
   }
@@ -114,18 +116,51 @@ export class ScheduleService {
     return (this.dependencies.supportedModes ?? ["opencode"]).includes(taskMode(definition))
   }
 
-  save(
-    input: Omit<TaskDefinition, "backendIdentity"> & { backendIdentity?: unknown },
-    enabled: boolean,
-    previous?: JobVersion,
-  ): JobVersion {
+  save(input: SubmittedDefinition, enabled: boolean, previous?: JobVersion): JobVersion {
+    return this.store.save(this.bindDefinition(input), enabled, this.now(), previous)
+  }
+
+  async create(id: string, input: SubmittedDefinition): Promise<ScheduleCreationReceipt> {
+    const existing = this.store.creationReceipt(id)
+    if (existing.state !== "missing") return existing
+    try {
+      if (input.deliveryTargetId) await this.verifyDeliveryTarget(input.deliveryTargetId)
+      const routing = this.dependencies.routing
+      const profile = routing?.current()
+      const definition = this.bindDefinition(input, profile?.identity)
+      this.validateCreationRoster(definition)
+      if (profile && routing && definition.agentId === OPENCODE_DEFAULT_AGENT_ID) {
+        await validateScheduledOpenCodeConfiguration(definition, profile)
+        validatePreparedProfile(profile, () => routing.current())
+        this.validateCreationRoster(definition)
+      }
+      return this.store.create(id, this.now(), () => definition)
+    } catch (error) {
+      // Validation waits on other processes. A competing request may already have committed this ID.
+      const committed = this.store.creationReceipt(id)
+      if (committed.state !== "missing") return committed
+      validateScheduleNextTime(input.schedule, this.now(), true)
+      throw error
+    }
+  }
+
+  private validateCreationRoster({ agentId, mode }: TaskDefinition): void {
+    if (mode.kind === "team" && mode.memberIds.length === 0) {
+      throw new OpenCodePreparationError("team_unavailable", "The Team has no configured members")
+    }
+    const agents = mode.kind === "team" ? [agentId, ...mode.memberIds] : [agentId]
+    if (agents.some((id) => id !== OPENCODE_DEFAULT_AGENT_ID && !this.dependencies.hasConfiguredAgent?.(id))) {
+      throw new OpenCodePreparationError("agent_unavailable", "A selected Agent is no longer configured")
+    }
+  }
+
+  private bindDefinition(input: SubmittedDefinition, backendIdentity = this.dependencies.routing?.current().identity): TaskDefinition {
     const { backendIdentity: _untrustedBinding, ...definition } = input
-    const backendIdentity = this.dependencies.routing?.current().identity
     if (backendIdentity?.kind === "custom" && definition.mode.kind === "team" &&
         (definition.agentId === OPENCODE_DEFAULT_AGENT_ID || definition.mode.memberIds.includes(OPENCODE_DEFAULT_AGENT_ID))) {
       throw new ScheduleStoreError("team_unavailable", "Scheduled OpenCode Team turns require the managed service")
     }
-    return this.store.save({ ...definition, ...(backendIdentity && { backendIdentity }) }, enabled, this.now(), previous)
+    return { ...definition, ...(backendIdentity && { backendIdentity }) }
   }
 
   requestStop(id: string): void {
@@ -372,6 +407,7 @@ export function openManagedScheduleService(deliveryControl?: string, chatBackend
     const delivery = deliveryControl ? createScheduledDelivery(deliveryControl) : undefined
     return new ScheduleService(store, {
       availabilityIssue: profileIssue,
+      hasConfiguredAgent: chatBackends?.hasConfiguredAgent,
       prepare: (definition, profile, revalidate) => chatBackends && profile && taskMode(definition) !== "opencode"
         ? chatBackends.prepare(definition, profile, revalidate) : prepareOpenCodeTurn(definition, profile, revalidate),
       reconcile: (run) => chatBackends && usesSharedBackend(run)

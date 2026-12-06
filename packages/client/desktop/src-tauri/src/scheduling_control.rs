@@ -152,7 +152,12 @@ impl Route {
                 let id = payload.as_ref().and_then(|value| value.get("jobId")).and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                     .ok_or("A scheduling job ID is required.")?;
-                ("GET", format!("/scheduling/job?jobId={}", url_encode(id)))
+                let suffix = match payload.as_ref().and_then(|value| value.get("creation")) {
+                    None => "",
+                    Some(Value::Bool(true)) => "&creation=1",
+                    _ => return Err("A valid scheduling creation lookup is required.".into()),
+                };
+                ("GET", format!("/scheduling/job?jobId={}{}", url_encode(id), suffix))
             }
             Operation::Enable => ("PUT", "/scheduling/enable".into()),
             Operation::Preview => ("POST", "/scheduling/preview".into()),
@@ -410,6 +415,29 @@ mod tests {
         assert_eq!(route.payload, Some(payload));
         assert!(Route::new(operation, None).is_err());
         assert!(Route::new(operation, Some(json!("run-id"))).is_err());
+    }
+
+    #[test]
+    fn ac_sched_031_job_creation_receipt_uses_the_named_scheduler_lookup() {
+        let id = "672e5a59-564d-42d1-91aa-f5357b58deba";
+        let request = Route::new(Operation::Job, Some(json!({"jobId": id, "creation": true}))).unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, format!("/scheduling/job?jobId={id}&creation=1"));
+        assert!(request.payload.is_none());
+        assert!(Route::new(Operation::Job, Some(json!({"jobId": id, "creation": "1"}))).is_err());
+        let ordinary = Route::new(Operation::Job, Some(json!({"jobId": id}))).unwrap();
+        assert_eq!(ordinary.path, format!("/scheduling/job?jobId={id}"));
+        let foreign = Route::new(Operation::Job, Some(json!({"jobId": "id&creation=0\r\n", "creation": true}))).unwrap();
+        assert_eq!(foreign.path, "/scheduling/job?jobId=id%26creation%3D0%0D%0A&creation=1");
+    }
+
+    #[test]
+    fn ac_sched_030_preserves_creation_receipt_and_schedule_error_over_ipc() {
+        let job = json!({"state": "saved", "enabled": true, "autoPaused": true, "nextDue": 1_814_455_800_000i64});
+        let receipt = format!("HTTP/1.0 200 OK\r\n\r\n{job}");
+        assert_eq!(decode_response(receipt.as_bytes()).unwrap(), job);
+        let invalid_schedule = b"HTTP/1.0 422 Unprocessable Entity\r\n\r\n{\"error\":\"invalid_schedule\"}";
+        assert_eq!(decode_response(invalid_schedule).unwrap_err(), "invalid_schedule");
     }
 
     #[test]

@@ -4,8 +4,9 @@ import { Hono } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { z } from "zod"
 import { OpenCodeProfileError } from "./opencode-profile"
+import { OpenCodePreparationError } from "./prepare-opencode-turn"
 import type { ScheduleService } from "./schedule-service"
-import { ScheduleStoreError } from "./schedule-store"
+import { ScheduleStoreError, validateScheduleNextTime } from "./schedule-store"
 import { nextScheduleTime } from "./schedule-time"
 
 const clock = { time: z.string().max(5), timeZone: z.string().min(1).max(128) }
@@ -23,6 +24,7 @@ const workspace = z.string().max(4096).refine(isAbsolute).refine((value) => !val
 const save = z.strictObject({
   enabled: z.boolean(),
   previous: jobVersion.optional(),
+  creationId: z.uuid().optional(),
   definition: z.strictObject({
     title: z.string().trim().min(1).max(256),
     prompt: z.string().min(1).max(32_000).refine((value) => value.trim() !== ""),
@@ -69,6 +71,10 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
   app.use("/scheduling/*", bodyLimit({ maxSize: 256 * 1024 }))
   app.onError((error, c) => {
     if (error instanceof OpenCodeProfileError) return c.json({ error: error.code }, 503)
+    if (error instanceof OpenCodePreparationError) {
+      const status = error.code === "connection_failed" ? 503 : error.code === "profile_changed" ? 409 : 422
+      return c.json({ error: error.code }, status)
+    }
     if (error instanceof ScheduleStoreError) {
       const status = error.code === "not_found" ? 404
         : ["invalid_schedule", "delivery_target_invalid", "team_unavailable"].includes(error.code) ? 422 : 409
@@ -90,6 +96,11 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
   app.get("/scheduling/job", (c) => {
     const id = z.uuid().safeParse(c.req.query("jobId"))
     if (!id.success) return c.json({ error: "invalid_request" }, 400)
+    const creation = c.req.query("creation")
+    if (creation !== undefined) {
+      if (creation !== "1") return c.json({ error: "invalid_request" }, 400)
+      return c.json(service.store.creationReceipt(id.data.toLowerCase()))
+    }
     return c.json(service.store.jobDetail(id.data))
   })
   app.post("/scheduling/preview", async (c) => {
@@ -105,9 +116,18 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
     const result = save.safeParse(await c.req.json().catch(() => null))
     if (!result.success) return c.json({ error: "invalid_request" }, 400)
     const { definition, enabled, previous } = result.data
+    const creationId = result.data.creationId?.toLowerCase()
+    if (creationId) {
+      if (previous || !enabled) return c.json({ error: "invalid_request" }, 400)
+      const existing = service.store.creationReceipt(creationId)
+      if (existing.state !== "missing") return c.json(existing)
+      validateScheduleNextTime(definition.schedule, service.now(), true)
+      const status = service.status()
+      if (status.state !== "ready") return c.json({ error: status.reason ?? "scheduler_unavailable" }, 503)
+    }
     if (!service.supports(definition)) return c.json({ error: "unsupported_task" }, 422)
-    if (definition.deliveryTargetId) await service.verifyDeliveryTarget(definition.deliveryTargetId)
-    const saved = service.save(definition, enabled, previous)
+    if (!creationId && definition.deliveryTargetId) await service.verifyDeliveryTarget(definition.deliveryTargetId)
+    const saved = creationId ? await service.create(creationId, definition) : service.save(definition, enabled, previous)
     service.wake()
     return c.json(saved)
   })

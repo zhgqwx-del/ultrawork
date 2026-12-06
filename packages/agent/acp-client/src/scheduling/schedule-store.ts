@@ -24,6 +24,17 @@ export interface JobVersion {
   version: number
 }
 
+export type ScheduleCreationReceipt =
+  | { state: "missing" | "deleted"; id: string }
+  | (JobVersion & {
+      state: "saved"
+      enabled: boolean
+      nextDue: number | null
+      autoPaused: boolean
+      title: string
+      timeZone: string
+    })
+
 interface Job extends JobVersion {
   definition: string
   enabled: number
@@ -110,6 +121,19 @@ export class ScheduleStoreError extends Error {
     "active_stop_unavailable" | "delivery_unavailable" | "delivery_target_invalid" | "recovery_unavailable" | "team_unavailable", message: string) {
     super(message)
   }
+}
+
+export function validateScheduleNextTime(schedule: Schedule, now: number, enabled: boolean): number | null {
+  let nextDue: number | null
+  try {
+    nextDue = nextScheduleTime(schedule, now)
+  } catch {
+    throw new ScheduleStoreError("invalid_schedule", "Invalid schedule date, time or time zone")
+  }
+  if (enabled && nextDue === null) {
+    throw new ScheduleStoreError("invalid_schedule", "One-time schedule needs a future date")
+  }
+  return nextDue
 }
 
 interface SubmissionTarget {
@@ -219,15 +243,7 @@ export class ScheduleStore {
       }
       const id = job?.id ?? randomUUID()
       const version = (job?.version ?? 0) + 1
-      let next: number | null
-      try {
-        next = nextScheduleTime(definition.schedule, Math.max(now, job?.watermark ?? now))
-      } catch {
-        throw new ScheduleStoreError("invalid_schedule", "Invalid schedule date, time or time zone")
-      }
-      if (enabled && next === null) {
-        throw new ScheduleStoreError("invalid_schedule", "One-time schedule needs a future date")
-      }
+      const next = validateScheduleNextTime(definition.schedule, Math.max(now, job?.watermark ?? now), enabled)
       this.db.query(`
         INSERT INTO jobs (id, version, definition, enabled, next_due) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET version = excluded.version, definition = excluded.definition,
@@ -236,6 +252,33 @@ export class ScheduleStore {
       if (job) this.invalidatePending(id, "changed")
       return { id, version }
     }).immediate()
+  }
+
+  create(id: string, now: number, bindDefinition: () => TaskDefinition): ScheduleCreationReceipt {
+    return this.db.transaction(() => {
+      const existing = this.creationReceipt(id)
+      if (existing.state !== "missing") return existing
+      const definition = bindDefinition()
+      const nextDue = validateScheduleNextTime(definition.schedule, now, true)
+      // A retry must never take the versioned edit path or replace a tombstone.
+      this.db.query("INSERT INTO jobs (id, version, definition, enabled, next_due) VALUES (?, 1, ?, 1, ?)")
+        .run(id, JSON.stringify(definition), nextDue)
+      return this.creationReceipt(id)
+    }).immediate()
+  }
+
+  creationReceipt(id: string): ScheduleCreationReceipt {
+    const job = this.db.query<Job & { auto_paused: number }, [string]>(`
+      SELECT jobs.*, (SELECT auto_paused FROM schedule_settings WHERE id = 1) AS auto_paused
+      FROM jobs WHERE id = ?
+    `).get(id)
+    if (!job) return { state: "missing", id }
+    if (job.deleted === 1) return { state: "deleted", id }
+    const { title, schedule: { timeZone } } = JSON.parse(job.definition) as TaskDefinition
+    return {
+      state: "saved", id, version: job.version, enabled: job.enabled === 1, nextDue: job.next_due,
+      autoPaused: job.auto_paused === 1, title, timeZone,
+    }
   }
 
   delete(previous: JobVersion): void {

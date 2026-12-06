@@ -6,6 +6,8 @@
 > 技术栈：Tauri 2 + React 19 + Vite 7 + OpenCode Sidecar (Bun compiled binary)
 > **想快速上手 → 直接看下面 §〇 三平台速查**。§二–§七 是 macOS 签名/公证细节，§八–§九 是交叉编译与 CI。三平台兼容背景见 ADR-037。
 
+macOS 安装包要求 **macOS 13 Ventura 或更新版本**。Ultrawork 和 MyWork 在 Intel 与 Apple Silicon 上使用相同的最低版本，随包的四个 Bun 侧车也以 13.0 为最低目标。 [Bun 平台要求](https://bun.com/docs/installation)
+
 ---
 
 ## 〇、三平台速查（dev / build / 安装包）
@@ -285,7 +287,7 @@ xcrun notarytool store-credentials "ultrawork-notarize" \
     ],
     "macOS": {
       "signingIdentity": null,
-      "minimumSystemVersion": "10.15"
+      "minimumSystemVersion": "13.0"
     }
   }
 }
@@ -293,6 +295,8 @@ xcrun notarytool store-credentials "ultrawork-notarize" \
 
 > `signingIdentity: null` 表示 Tauri 自动从 Keychain 取 "Developer ID Application" 证书。
 > 也可以显式指定：`"signingIdentity": "Developer ID Application: Your Name (TEAM_ID)"`
+
+两品牌共用 `bundle.macOS.minimumSystemVersion`。发布构建在继续校验签名和公证前，读取实际 `.app` 的 `LSMinimumSystemVersion` 核对该值。
 
 ### 3.2 设置环境变量（打包时）
 

@@ -12,6 +12,11 @@ afterEach(() => { for (const directory of temporary.splice(0)) rmSync(directory,
 function directory() { const root = realpathSync(mkdtempSync(path.join(tmpdir(), "release-ci-fixture-"))); temporary.push(root); return root }
 const tag = "refs/tags/v1.2.3"
 
+test("macOS installers declare the 13.0 minimum of the bundled sidecars", async () => {
+  const config = await Bun.file(path.join(import.meta.dir, "../packages/client/desktop/src-tauri/tauri.conf.json")).json()
+  expect(config.bundle.macOS.minimumSystemVersion).toBe("13.0")
+})
+
 test("tags always plan both editions across three platforms; dispatch may select one or both", () => {
   const matrix = releaseMatrix("push", "default")
   expect(matrix.include.length).toBe(6)

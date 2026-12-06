@@ -29,7 +29,8 @@ const apiStub = {
   patchGlobalConfig: h.patchGlobalConfig,
   getGlobalConfig: h.getGlobalConfig,
 }
-vi.mock("@/lib/use-api", () => ({ useApi: () => apiStub }))
+let currentApi = apiStub
+vi.mock("@/lib/use-api", () => ({ useApi: () => currentApi }))
 vi.mock("@/lib/i18n-context", () => ({ useI18n: () => ({ t: (k: string) => k }) }))
 vi.mock("sonner", () => ({ toast: { error: h.toastError, info: h.toastInfo, success: vi.fn(), message: vi.fn() } }))
 vi.mock("@tauri-apps/api/core", () => ({ invoke: h.invoke }))
@@ -51,13 +52,15 @@ import { ModelProvider, useModel } from "@/lib/model-context"
 const retry = vi.fn()
 
 function Harness() {
-  const { currentModel, freeTrialConsent, maybeOfferFreeTrial, revokeFreeTrial } = useModel()
+  const { currentModel, getCurrentModel, setModel, freeTrialConsent, maybeOfferFreeTrial, revokeFreeTrial } = useModel()
   return (
     <div>
       <div data-testid="model">{currentModel}</div>
+      <div data-testid="send-model">{getCurrentModel()}</div>
       <div data-testid="consent">{String(freeTrialConsent)}</div>
       <button data-testid="gate" onClick={() => { void maybeOfferFreeTrial(retry) }}>gate</button>
       <button data-testid="revoke" onClick={() => { void revokeFreeTrial() }}>revoke</button>
+      <button data-testid="select-model" onClick={() => { void setModel("fixture/selected") }}>select model</button>
     </div>
   )
 }
@@ -75,6 +78,7 @@ async function renderProvider() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  currentApi = apiStub
   h.getConfig.mockResolvedValue({})
   h.getGlobalConfig.mockResolvedValue({})
   h.patchGlobalConfig.mockResolvedValue({})
@@ -83,6 +87,57 @@ beforeEach(() => {
   h.invoke.mockImplementation((cmd: string) => {
     if (cmd === "get_free_trial_consent") return Promise.resolve({ consented: false })
     return Promise.resolve(undefined)
+  })
+})
+
+describe("ModelProvider workspace and backend changes", () => {
+  it("does not expose the old model while a new workspace loads or has no configured model", async () => {
+    h.getConfig.mockResolvedValue({ model: "fixture/old-workspace" })
+    const renderTree = () => <ModelProvider><Harness /></ModelProvider>
+    const view = render(renderTree())
+    const selected = screen.getByTestId("model")
+    await waitFor(() => expect(selected).toHaveTextContent("fixture/old-workspace"))
+
+    let resolveConfig!: (config: object) => void
+    const getConfig = vi.fn(() => new Promise<object>((resolve) => { resolveConfig = resolve }))
+    currentApi = { ...apiStub, getConfig }
+    view.rerender(renderTree())
+
+    expect(selected).toBeEmptyDOMElement()
+    expect(screen.getByTestId("send-model")).toBeEmptyDOMElement()
+    await act(async () => resolveConfig({}))
+    expect(selected).toBeEmptyDOMElement()
+  })
+
+  it("does not restore a model when its earlier connection finishes saving after a switch", async () => {
+    h.getConfig.mockResolvedValue({ model: "fixture/old-workspace" })
+    let completeSelection!: (result: object) => void
+    h.patchConfig.mockImplementationOnce(() => new Promise<object>((resolve) => { completeSelection = resolve }))
+    const renderTree = () => <ModelProvider><Harness /></ModelProvider>
+    const view = render(renderTree())
+    const selected = screen.getByTestId("model")
+    await waitFor(() => expect(selected).toHaveTextContent("fixture/old-workspace"))
+    fireEvent.click(screen.getByTestId("select-model"))
+
+    currentApi = { ...apiStub, getConfig: vi.fn(async () => ({ model: "fixture/new-workspace" })) }
+    view.rerender(renderTree())
+    await waitFor(() => expect(selected).toHaveTextContent("fixture/new-workspace"))
+    await act(async () => completeSelection({}))
+    expect(selected).toHaveTextContent("fixture/new-workspace")
+    expect(screen.getByTestId("send-model")).toHaveTextContent("fixture/new-workspace")
+  })
+
+  it("keeps a newly saved selection when the initial config read returns an empty model late", async () => {
+    let completeRead!: (result: object) => void
+    h.getConfig.mockImplementationOnce(() => new Promise<object>((resolve) => { completeRead = resolve }))
+    render(<ModelProvider><Harness /></ModelProvider>)
+    const selected = screen.getByTestId("model")
+    fireEvent.click(screen.getByTestId("select-model"))
+    await waitFor(() => expect(selected).toHaveTextContent("fixture/selected"))
+
+    await act(async () => completeRead({}))
+    expect(selected).toHaveTextContent("fixture/selected")
+    expect(screen.getByTestId("send-model")).toHaveTextContent("fixture/selected")
   })
 })
 

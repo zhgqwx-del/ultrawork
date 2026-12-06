@@ -36,7 +36,10 @@ interface ModelContextValue {
 const ModelContext = createContext<ModelContextValue | undefined>(undefined)
 
 export function ModelProvider({ children }: { children: React.ReactNode }) {
-  const [currentModel, setCurrentModel] = useState("")
+  const api = useApi()
+  const { t } = useI18n()
+  const [selection, setSelection] = useState(() => ({ api, model: "" }))
+  const currentModel = selection.api === api ? selection.model : ""
   const [freeTrialConsent, setFreeTrialConsent] = useState(false)
   const [cardOpen, setCardOpen] = useState(false)
   const [enabling, setEnabling] = useState(false)
@@ -52,15 +55,25 @@ export function ModelProvider({ children }: { children: React.ReactNode }) {
   freeTrialConsentRef.current = freeTrialConsent
   // Keep the provenance of known free models when a catalog refresh removes a failed model.
   const knownFreeModelsRef = useRef(new Set<string>())
-  const api = useApi()
-  const { t } = useI18n()
+  const apiRef = useRef(api)
+  apiRef.current = api
+  const selectionRevision = useRef(0)
+
+  const updateModel = useCallback((source: typeof api, model: string) => {
+    if (apiRef.current !== source) return false
+    selectionRevision.current++
+    currentModelRef.current = model
+    setSelection({ api: source, model })
+    return true
+  }, [])
 
   // Load current model + consent state from persisted config on mount.
   useEffect(() => {
     let cancelled = false
+    const revision = selectionRevision.current
     api.getConfig()
       .then((cfg: OpenCodeConfig) => {
-        if (!cancelled && cfg.model) setCurrentModel(cfg.model)
+        if (!cancelled && selectionRevision.current === revision) updateModel(api, cfg.model ?? "")
       })
       .catch(() => { /* ignore — server may not be ready */ })
     getConsent()
@@ -71,20 +84,18 @@ export function ModelProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => { /* stub host / missing command → treat as not consented */ })
     return () => { cancelled = true }
-  }, [api])
+  }, [api, updateModel])
 
   const getCurrentModel = useCallback(() => currentModelRef.current, [])
 
   const setModel = useCallback(async (model: string) => {
     try {
       await api.patchConfig({ model })
-      currentModelRef.current = model
-      setCurrentModel(model)
-      toast.success(t("model.switchSuccess"))
+      if (updateModel(api, model)) toast.success(t("model.switchSuccess"))
     } catch {
       toast.error(t("error.switchModel"))
     }
-  }, [api, t])
+  }, [api, t, updateModel])
 
   const revokeFreeTrial = useCallback(async () => {
     try {
@@ -93,12 +104,11 @@ export function ModelProvider({ children }: { children: React.ReactNode }) {
       setFreeTrialConsent(false)
       // Reflect the cleared default in the selector (server default-resolution takes over).
       const cfg = await api.getConfig().catch(() => ({}) as OpenCodeConfig)
-      currentModelRef.current = cfg.model ?? ""
-      setCurrentModel(cfg.model ?? "")
+      updateModel(api, cfg.model ?? "")
     } catch {
       toast.error(t("error.switchModel"))
     }
-  }, [api, t])
+  }, [api, t, updateModel])
 
   const maybeOfferFreeTrial = useCallback(async (retry: () => void): Promise<boolean> => {
     // Read refs, not captured state: the post-consent retry re-enters this from a stale closure,
@@ -134,16 +144,15 @@ export function ModelProvider({ children }: { children: React.ReactNode }) {
       const seeded = await runEnableFreeTrial(makeFreeTrialDeps(api), candidates[0])
       // Update the refs SYNCHRONOUSLY (before retry) so the stale retry closure's gate re-entry
       // sees the seeded model / consent and lets the send through instead of re-opening the card.
-      currentModelRef.current = seeded
+      const sameWorkspace = updateModel(api, seeded)
       freeTrialConsentRef.current = true
-      setCurrentModel(seeded)
       setFreeTrialConsent(true)
       setCardOpen(false)
       // Resume the send that triggered the card. Empty-model dispatch now resolves to the
       // seeded default server-side, so a stale captured closure is still correct.
       const retry = pendingRetryRef.current
       pendingRetryRef.current = null
-      retry?.()
+      if (sameWorkspace) retry?.()
     } catch {
       toast.error(t("freeTrial.unavailable"))
       pendingRetryRef.current = null
@@ -151,7 +160,7 @@ export function ModelProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setEnabling(false)
     }
-  }, [api, t])
+  }, [api, t, updateModel])
 
   const advanceFreeTrialModel = useCallback(async (
     failedModel: string,

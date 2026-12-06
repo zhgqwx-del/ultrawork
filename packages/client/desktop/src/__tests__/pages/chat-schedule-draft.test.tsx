@@ -90,7 +90,9 @@ test("a chat handoff waits for the scheduler, prefills a Team form and cancels t
   start()
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "schedule.refresh" })))
 
+  expect(await screen.findByLabelText("schedule.quickFill.label")).toHaveValue(sourceText)
   expect(await screen.findByLabelText("schedule.prompt")).toHaveValue(definition.prompt)
+  fireEvent.click(screen.getByRole("button", { name: "schedule.quickFill.details" }))
   expect(screen.getByLabelText("schedule.workspace")).toHaveValue(definition.workspace)
   expect(screen.getByLabelText("schedule.time")).toHaveValue("17:30")
   expect(screen.getByLabelText("schedule.timeZone")).toHaveValue("Asia/Shanghai")

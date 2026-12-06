@@ -257,23 +257,35 @@ async function probeInstalledHost(executable: string, variant: string) {
       }
       const status = await get(registry.acp, "/scheduling/status")
       assert(status.ok, `Scheduling status returned HTTP ${status.status}`)
-      assert.deepEqual(await status.json(), { state: "ready", supportedModes: ["opencode", "external", "team"] })
+      assert.deepEqual(await status.json(), {
+        state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true,
+      })
       const forbidden = await get(registry.acp, "/scheduling/jobs")
       await forbidden.body?.cancel()
       assert.equal(forbidden.status, 403, "Shared Basic auth cannot read scheduled tasks")
     })
     console.log(`PASS ${variant}: installed ${identity.productName} launched all four sidecars and the scheduler`)
     if (fixture && task && desktop) await desktop.verify(pid, fixture, task, identity.productName)
-    if (fixture && task && windows) await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier)
-    if (windows) run("taskkill.exe", ["/PID", String(pid), "/T", "/F"])
-    else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
+    if (fixture && task && windows) {
+      const databasePath = path.join(env.XDG_DATA_HOME!, identity.namespace, "scheduling", "schedules.sqlite")
+      await verifyWindowsDesktop(pid, fixture, task, identity.productName, identity.identifier, databasePath)
+    }
+    if (windows) {
+      const termination = spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "inherit", timeout: 240_000, windowsHide: true,
+      })
+      // taskkill reports one status for the whole tree. The verified test processes still need to exit.
+      if (termination.error || termination.status !== 0) {
+        console.warn(`taskkill for ${variant} returned ${termination.error?.message ?? termination.status ?? termination.signal}. Checking installed host and sidecar exit.`)
+      }
+    } else assert(child.kill("SIGTERM"), "Could not terminate the installed host")
     await waitFor(`${variant} host and sidecar cleanup`, 15_000, () => {
       assert(exited())
       for (const sidecarPid of ownedPids) assert(!alive(sidecarPid), `Sidecar ${sidecarPid} is still alive`)
       if (!windows) assert(!existsSync(registryFile), "Graceful shutdown did not remove the runtime registry")
     })
     clean = true
-    console.log(`PASS ${variant}: ${windows ? "test-owned process tree terminated" : "SIGTERM removed the registry and all four sidecars"}`)
+    console.log(`PASS ${variant}: ${windows ? "test-owned host and all four sidecars terminated" : "SIGTERM removed the registry and all four sidecars"}`)
   } catch (error) {
     console.error(error)
     if (log) console.error(log)
@@ -321,7 +333,7 @@ async function linuxInstall() {
 
 async function windowsInstall() {
   const format = process.env.ULTRAWORK_VERIFY_WINDOWS_FORMAT || "all"
-  assert(format === "all" || format === "msi" || format === "nsis", "Expected all, msi or nsis for Windows installer verification")
+  assert(["all", "msi", "nsis", "nsis-offline"].includes(format), "Unknown Windows installer verification format")
   const local = process.env.LOCALAPPDATA
   const global = process.env.ProgramW6432 ?? process.env.ProgramFiles
   assert(local && global, "Windows installer destinations are required")
@@ -339,8 +351,7 @@ async function windowsInstall() {
     ["NSIS-offline", /-offline-setup\.exe$/],
     ["MSI", /\.msi$/],
   ] as const) {
-    if (format === "msi" && variant !== "MSI") continue
-    if (format === "nsis" && variant !== "NSIS") continue
+    if (format !== "all" && format !== variant.toLowerCase()) continue
     const msi = variant === "MSI"
     if (msi) {
       mkdirSync(diagnostics, { recursive: true })

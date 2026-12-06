@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
-import { ApiError, type ProviderModel } from "@agent/api-client"
+import { ApiError, createApiClient, type ApiClient, type ProviderModel } from "@agent/api-client"
 import { Connector, OPENCODE_DEFAULT_AGENT_ID, OpenCodeBackend, type PromptOptions, type SessionRef } from "@agent/connector"
 import {
   resolveOpenCodeProfile, resolveOpenCodeProfileForTask, sameOpenCodeIdentity,
@@ -86,8 +86,8 @@ export function sameScheduledWorkspace(returned: string | undefined, expected: s
   return false
 }
 
-async function preflightModel(backend: OpenCodeBackend, requested: string | undefined) {
-  const [config, providers] = await Promise.all([backend.api.getConfig(), backend.api.getProviders()])
+async function preflightModel(api: ApiClient, requested: string | undefined, configRoot: string) {
+  const [config, providers] = await Promise.all([api.getConfig(), api.getProviders()])
   const model = requested || config.model || undefined
   const zen = providers.find((provider) => provider.id === "opencode")
   if (model) {
@@ -109,7 +109,19 @@ async function preflightModel(backend: OpenCodeBackend, requested: string | unde
     ? zenModelRequiresConsent(model)
     : zen?.connected.some((id) => zenModelRequiresConsent(`${ZEN_MODEL_PREFIX}${id}`)) === true) ||
     (typeof config.small_model === "string" && zenModelRequiresConsent(config.small_model))
+  if (requiresConsent) assertFreeTrialConsent(configRoot)
   return { model, requiresConsent }
+}
+
+/** Check the model in its actual workspace without creating or starting a conversation. */
+export async function validateScheduledOpenCodeConfiguration(definition: TaskDefinition, profile: ResolvedOpenCodeProfile): Promise<void> {
+  validateTask({ ...definition, mode: { kind: "single" } }, profile)
+  const api = createApiClient({ ...profile.connection, workingDirectory: definition.workspace, timeoutMs: 4000 })
+  try {
+    await preflightModel(api, definition.model, profile.configRoot)
+  } catch (error) {
+    throw error instanceof OpenCodePreparationError ? error : connectionFailure(error)
+  }
 }
 
 function connectionFailure(error: unknown): OpenCodePreparationError {
@@ -154,8 +166,7 @@ export async function prepareOpenCodeTurn(
   let teamSession: SessionRef | undefined
 
   try {
-    const { model, requiresConsent } = await preflightModel(backend, definition.model)
-    if (requiresConsent) assertFreeTrialConsent(profile.configRoot)
+    const { model, requiresConsent } = await preflightModel(backend.api, definition.model, profile.configRoot)
     // The fresh session has no earlier turns. Keep this first message before
     // server-generated assistant IDs even when the custom server's clock differs.
     const messageId = `msg_000000000000${randomBytes(7).toString("hex")}`
