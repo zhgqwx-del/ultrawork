@@ -267,6 +267,18 @@ export class ScheduleStore {
     }).immediate()
   }
 
+  abandonCreation(id: string): ScheduleCreationReceipt {
+    return this.db.transaction(() => {
+      const existing = this.creationReceipt(id)
+      if (existing.state !== "missing") return existing
+      // A timed-out request may still be in preflight. The v11 deleted row
+      // keeps that ID unavailable when it attempts to commit, even after rollback.
+      this.db.query(`INSERT INTO jobs (id, version, definition, enabled, deleted, pause_reason)
+        VALUES (?, 1, '{}', 0, 1, 'creation_abandoned')`).run(id)
+      return { state: "deleted" as const, id }
+    }).immediate()
+  }
+
   creationReceipt(id: string): ScheduleCreationReceipt {
     const job = this.db.query<Job & { auto_paused: number }, [string]>(`
       SELECT jobs.*, (SELECT auto_paused FROM schedule_settings WHERE id = 1) AS auto_paused

@@ -17,7 +17,6 @@ import {
 } from "@/lib/draft-context"
 import { useScreenshot } from "@/lib/use-screenshot"
 import { useChatSchedule } from "@/lib/use-chat-schedule"
-import { analyzeHomeSchedule } from "@/lib/chat-schedule-intent"
 import { useConfig } from "@/lib/config-context"
 import { isAutoApiBaseUrl } from "@/lib/config"
 import { isNativeDesktop } from "@/lib/desktop-runtime"
@@ -158,15 +157,11 @@ export function HomePage() {
   }, [mode, attach, t])
 
   const isACP = isACPAgentId(agentId)
-  const [scheduleTimeZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")
-  const scheduleIntent = useMemo(() => analyzeHomeSchedule(input, scheduleTimeZone), [input, scheduleTimeZone])
-  const explicitSchedule = scheduleIntent.kind === "explicit" ? scheduleIntent : undefined
   const scheduleMode = useMemo(() => mode === "team"
     ? { kind: "team" as const, memberIds: [...memberIds] }
     : { kind: "single" as const }, [mode, memberIds])
   const scheduleModel = isACP ? undefined : currentModel || undefined
-  const scheduleSaved = useCallback((sourceText: string) => clearDraftTextIfMatching(HOME_DRAFT_KEY, sourceText), [clearDraftTextIfMatching])
-  const scheduleCreation = useScheduleCreation(scheduleSaved, config.apiBaseUrl)
+  const scheduleCreation = useScheduleCreation(clearDraftTextIfMatching, config)
   const schedulePending = ["submitting", "checking", "unknown"].includes(scheduleCreation.state.kind)
   const chatSchedule = useChatSchedule({
     text: input,
@@ -175,9 +170,10 @@ export function HomePage() {
     mode: scheduleMode,
     model: scheduleModel,
     sourceKey: HOME_DRAFT_KEY,
-    available: scheduleIntent.kind === "suggestion" && !schedulePending && Boolean(workspacePath) && !sending &&
-      !attach.blocker && !attach.checking && attach.items.length === 0,
+    available: !schedulePending && !sending && !attach.blocker && !attach.checking,
+    hasFiles: attach.items.length > 0,
   })
+  const explicitSchedule = chatSchedule.request
 
   // Read the live draft text without making it an effect dependency (the hand-off effect
   // below must run on `location.state`, not on every keystroke).
@@ -350,10 +346,7 @@ export function HomePage() {
     }
   }
 
-  const handleSend = async () => {
-    // Explicit requests are handled by the dedicated scheduling button, even
-    // while the plan or its execution settings still need attention.
-    if (explicitSchedule) return
+  const handleChatSend = async () => {
     const text = input.trim()
     // An attachment with no text is a complete turn — don't require typing.
     if ((!text && attach.items.length === 0) || sending) return
@@ -362,10 +355,10 @@ export function HomePage() {
     if (attach.blocker || attach.checking) return
     // Pre-dispatch consent gate (ADR-057): offer the free-trial card instead of dispatching when
     // the only usable models are free Zen models and the user hasn't opted in. On consent it
-    // re-invokes handleSend, which then falls through to the real dispatch. Skipped for ACP agents
+    // re-invokes ordinary dispatch. Skipped for ACP agents
     // (Claude/Gemini CLI) — they carry their own auth and ignore the opencode model entirely, so a
     // free-Zen-model card would be meaningless there.
-    if (!isACP && await maybeOfferFreeTrial(() => { void handleSend() })) return
+    if (!isACP && await maybeOfferFreeTrial(() => { void handleChatSend() })) return
     // Team mode runs on ACP, which is text-only; the composer already hides the attach
     // button there, so this is belt-and-braces rather than a reachable path.
     if (mode === "team") await handleTeamSend(text)
@@ -418,8 +411,9 @@ export function HomePage() {
             <ChatInput
               value={input}
               onChange={setInput}
-              onSend={handleSend}
-              scheduleAction={chatSchedule.openSuggestion}
+              onSend={() => { if (!explicitSchedule) void handleChatSend() }}
+              scheduleAction={explicitSchedule ? undefined : chatSchedule.openSuggestion}
+              onSendAsChat={explicitSchedule && !schedulePending ? handleChatSend : undefined}
               attachments={attachmentSlot}
               placeholder={mode === "team" ? t("team.inputPlaceholder") : t("placeholder.askAnything")}
               disabled={sending}

@@ -40,6 +40,7 @@ interface ChatInputProps {
   onChange: (value: string) => void
   onSend: () => void
   scheduleAction?: () => void
+  onSendAsChat?: () => void
   attachments?: AttachmentSlot
   /** Turns the send button into a stop button while loading. Lives here (and
    *  not only in ExecutionStatus) because the input never moves: the in-flow
@@ -178,6 +179,7 @@ export function ChatInput({
   onChange,
   onSend,
   scheduleAction,
+  onSendAsChat,
   attachments,
   onStop,
   placeholder,
@@ -472,6 +474,13 @@ export function ChatInput({
           className="flex min-h-7 w-fit items-center gap-1.5 rounded-lg bg-[var(--color-accent)] px-2 text-xs font-medium text-[var(--color-fg)] transition-colors hover:text-[var(--color-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-ring)]">
           <CalendarClock className="size-3.5" />
           {t("schedule.fromChat")}
+        </button>
+      )}
+
+      {onSendAsChat && canSend && !isComposing && (
+        <button type="button" onClick={onSendAsChat}
+          className="min-h-7 w-fit rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {t("schedule.sendAsChat")}
         </button>
       )}
 

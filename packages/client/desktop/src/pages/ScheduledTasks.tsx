@@ -8,6 +8,7 @@ import { TopBar } from "@/components/layout/top-bar"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { ScheduleCreationStatus } from "@/components/scheduling/schedule-creation-status"
 import { ScheduleEditor, scheduledTime } from "@/components/scheduling/schedule-editor"
 import { scheduleRecurrence } from "@/components/scheduling/schedule-recurrence"
 import { useAgents } from "@/lib/agent-context"
@@ -23,6 +24,7 @@ import { validateScheduleWorkspace } from "@/lib/schedule-validation"
 import { isCurrentScheduleBackend, pendingConversationIds, scheduledMode, scheduledReplyDeadline, schedulingClient, type DeliveryTarget, type ScheduledJob, type ScheduledJobSummary, type ScheduledMode, type ScheduledRun, type ScheduledRunStatus, type ScheduleRecoveryRun, type ScheduleStatus, type TaskDefinition } from "@/lib/scheduling-client"
 import { useConnector } from "@/lib/sse-context"
 import type { ChatScheduleHandoff } from "@/lib/use-chat-schedule"
+import { useScheduleCreation } from "@/lib/use-schedule-creation"
 import { cn } from "@/lib/utils"
 import { useWorkspace } from "@/lib/workspace-context"
 
@@ -69,6 +71,8 @@ export function ScheduledTasksPage() {
   const { agents, bindSessionAgent } = useAgents()
   const connector = useConnector()
   const { clearDraftTextIfMatching } = useDraftDispatch()
+  const creation = useScheduleCreation(clearDraftTextIfMatching, config)
+  const creationState = creation.state
   const navigate = useNavigate()
   const { key, pathname, search, hash, state: locationState } = useLocation()
   const { getScheduledTasksReturn } = useSidebar()
@@ -214,6 +218,16 @@ export function ScheduledTasksPage() {
   }, [native, refresh])
 
   useEffect(() => {
+    if (creationState.kind !== "saved") return
+    const { source } = creationState
+    if (source) {
+      setEditor((current) => current?.kind === "create" && current.handoff?.sourceKey === source.key &&
+        current.handoff.sourceText === source.text ? null : current)
+    }
+    void refresh()
+  }, [creationState, refresh])
+
+  useEffect(() => {
     if (!editor) return
     let cancelled = false
     void schedulingClient.deliveryTargets().then(
@@ -320,8 +334,19 @@ export function ScheduledTasksPage() {
   }
 
   const activeHandoff = editor?.kind === "create" ? editor.handoff : undefined
+  const creationPending = creationState.kind === "checking" || creationState.kind === "submitting" || creationState.kind === "unknown"
+  const creationUnsupported = Boolean(activeHandoff && ready && !status?.supportsCreationRecovery)
 
   function save(definition: TaskDefinition, action: "save" | "enable" | "test") {
+    if (activeHandoff && creationPending) return
+    if (activeHandoff && action === "enable") {
+      if (!ready || creationUnsupported || mutation.current) return
+      setError(undefined)
+      setNotice(undefined)
+      void creation.submit(definition, { key: activeHandoff.sourceKey, text: activeHandoff.sourceText })
+      return
+    }
+
     const job = editor?.kind === "edit" ? editor.job : null
     void perform(async () => {
       await validateScheduleWorkspace(definition, config.apiBaseUrl)
@@ -437,6 +462,8 @@ export function ScheduledTasksPage() {
           {readFailed && ready && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{t("schedule.readFailed")}</p>}
           {(error || taskLinkError) && <p role="alert" className="rounded-lg border border-border p-3 text-sm text-red-700 dark:text-red-300">{error ?? taskLinkError}</p>}
           {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
+          {creationUnsupported && <p role="status" className="text-sm text-muted-foreground">{t("schedule.creationUnsupported")}</p>}
+          <ScheduleCreationStatus creation={creation} />
           {!editor && ready && recoveryRun && <section aria-labelledby="schedule-recovery-title" className="grid gap-2 rounded-lg border border-border p-4 text-sm">
             <h2 id="schedule-recovery-title" className="font-medium">{t("schedule.recovery.title")}</h2>
             {recoveryRun.job_title && <p>{recoveryRun.job_title}</p>}
@@ -452,9 +479,11 @@ export function ScheduledTasksPage() {
             </> : <Button type="button" size="sm" variant="outline" className="justify-self-start" disabled={busy}
               onClick={() => setRecoveringRunId(recoveryRun.id)}>{t("schedule.recovery.review")}</Button>}
           </section>}
-          {editor ? <ScheduleEditor job={editor.kind === "edit" ? editor.job : null}
+          {editor ? <ScheduleEditor key={editor.kind === "edit" ? `job:${editor.job.id}:${editor.job.version}` : activeHandoff?.sourceKey ?? "new"}
+            job={editor.kind === "edit" ? editor.job : null}
             initialDefinition={activeHandoff?.definition} initialSentence={activeHandoff?.sourceText}
-            modes={modes} targets={targets} busy={busy} managed={isAutoApiBaseUrl(config.apiBaseUrl)}
+            modes={modes} targets={targets} busy={busy || Boolean(activeHandoff && creationPending)} managed={isAutoApiBaseUrl(config.apiBaseUrl)}
+            enableDisabled={creationUnsupported}
             onCancel={activeHandoff ? closePage : () => setEditor(null)} onSave={save} />
           : canBrowse && <Tabs value={view} onValueChange={selectView} activationMode="manual" className="grid min-w-0 gap-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

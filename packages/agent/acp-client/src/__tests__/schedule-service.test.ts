@@ -374,6 +374,147 @@ test("AC-SCHED-031: fixed creation IDs are private, survive reopen and identify 
   expect(sendCalls).toBe(0)
 })
 
+test("AC-SCHED-036: abandoning a missing creation ID wins against a delayed request and survives reopen", async () => {
+  const id = "aac246cb-d166-4e8f-8ea9-84a98792377f"
+  const savedId = "875bf873-e8c2-4e97-8728-c8c9bdf297fa"
+  const target = { id: "fixture-target", label: "Fixture", channelType: "dingtalk" }
+  let enteredPreflight!: () => void
+  let releasePreflight!: () => void
+  const entered = new Promise<void>((resolve) => { enteredPreflight = resolve })
+  const held = new Promise<void>((resolve) => { releasePreflight = resolve })
+  const dependencies = {
+    now: () => due - 1000,
+    availabilityIssue: () => null,
+    prepare: async () => { throw new Error("Creation must never prepare a turn") },
+    reconcile: async () => undefined,
+    delivery: {
+      async list() { enteredPreflight(); await held; return [target] },
+      async readResult() { return undefined },
+      async send() { throw new Error("Creation must never deliver") },
+    },
+  }
+  function open() {
+    const service = new ScheduleService(new ScheduleStore(database), dependencies)
+    services.push(service)
+    const app = createSchedulingRoutes(service, auth["X-Ultrawork-Schedule-Control"])
+    return {
+      service,
+      read: (path: string) => app.request(path, { headers: auth }),
+      write: (body: object, headers: HeadersInit = auth) =>
+        app.request("/scheduling/jobs", { method: "PUT", headers, body: JSON.stringify(body) }),
+    }
+  }
+  const first = open()
+  const peer = open()
+  const payload = { enabled: true, creationId: id, definition: { ...task, deliveryTargetId: target.id } }
+  const pending = Promise.resolve(first.write(payload))
+  expect(await Promise.race([entered.then(() => true), pending.then(() => false)])).toBe(true)
+  const receiptPath = `/scheduling/job?jobId=${id}&creation=1`
+  try {
+    expect(await (await peer.read(receiptPath)).json()).toEqual({ state: "missing", id })
+    expect((await peer.write({ abandonCreationId: id }, {})).status).toBe(403)
+    expect((await peer.write({ abandonCreationId: id, enabled: true })).status).toBe(400)
+    const fence = await peer.write({ abandonCreationId: id.toUpperCase() })
+    expect(fence.status).toBe(200)
+    expect(await fence.json()).toEqual({ state: "deleted", id })
+  } finally {
+    releasePreflight()
+    await pending
+  }
+  expect(await (await pending).json()).toEqual({ state: "deleted", id })
+  expect(await (await peer.read(receiptPath)).json()).toEqual({ state: "deleted", id })
+  expect((await peer.read(`/scheduling/job?jobId=${id}`)).status).toBe(404)
+  expect(await (await peer.read("/scheduling/status")).json()).toMatchObject({
+    state: "ready", supportsCreationId: true, supportsCreationRecovery: true,
+  })
+  expect(peer.service.store.jobs().jobs).toEqual([])
+  expect(peer.service.store.history(id)).toEqual([])
+  await first.service.close()
+  await peer.service.close()
+
+  const reopened = open()
+  expect(await (await reopened.write(payload)).json()).toEqual({ state: "deleted", id })
+  expect(await (await reopened.write({ abandonCreationId: id })).json()).toEqual({ state: "deleted", id })
+  const saved = await (await reopened.write({ ...payload, creationId: savedId })).json()
+  expect(saved).toMatchObject({ state: "saved", id: savedId, enabled: true })
+  expect(await (await reopened.write({ abandonCreationId: savedId })).json()).toEqual(saved)
+  expect(reopened.service.store.jobs().jobs).toMatchObject([{ id: savedId, enabled: true }])
+  using rollback = new Database(database, { readonly: true })
+  expect(rollback.query("PRAGMA user_version").get()).toEqual({ user_version: 11 })
+  expect(rollback.query("SELECT enabled, deleted, next_due, definition FROM jobs WHERE id = ?").get(id)).toEqual({
+    enabled: 0, deleted: 1, next_due: null, definition: "{}",
+  })
+})
+
+test("AC-SCHED-036: keyed creation checks the original backend before preflight and again before committing", async () => {
+  const id = "e432bbb2-7118-46e8-8c39-f04d84c70208"
+  const target = { id: "fixture-target", label: "Fixture", channelType: "dingtalk" }
+  const profile = (host: string): ResolvedOpenCodeProfile => {
+    const baseUrl = `http://${host}.invalid`
+    return {
+      identity: { kind: "custom", brandId: "ultrawork", baseUrl, username: "fixture" },
+      connection: { baseUrl, username: "fixture", password: "fixture-only" },
+      configRoot: workspace,
+    }
+  }
+  const original = profile("first")
+  const replacement = profile("second")
+  let current = replacement
+  let calls = 0
+  let enteredPreflight!: () => void
+  let releasePreflight!: () => void
+  const entered = new Promise<void>((resolve) => { enteredPreflight = resolve })
+  const held = new Promise<void>((resolve) => { releasePreflight = resolve })
+  const service = new ScheduleService(new ScheduleStore(database), {
+    now: () => due - 1000,
+    availabilityIssue: () => null,
+    supportedModes: ["opencode", "external"],
+    hasConfiguredAgent: (agent) => agent === "acp:fixture",
+    prepare: async () => { throw new Error("Creation must never prepare a turn") },
+    reconcile: async () => undefined,
+    routing: { current: () => current, resolve: () => current },
+    delivery: {
+      async list() { calls++; enteredPreflight(); await held; return [target] },
+      async readResult() { return undefined },
+      async send() { throw new Error("Creation must never deliver") },
+    },
+  })
+  services.push(service)
+  const app = createSchedulingRoutes(service, auth["X-Ultrawork-Schedule-Control"])
+  const write = (body: object) => app.request("/scheduling/jobs", {
+    method: "PUT", headers: auth, body: JSON.stringify(body),
+  })
+  const definition = { ...task, agentId: "acp:fixture", deliveryTargetId: target.id }
+  const payload = { definition, enabled: true, creationId: id, expectedBackend: original.identity }
+  expect((await write({ ...payload, expectedBackend: { ...original.identity, password: "ignored" } })).status).toBe(400)
+  expect((await write({ ...payload, creationId: undefined })).status).toBe(400)
+  const rejected = await write(payload)
+  expect(rejected.status).toBe(409)
+  expect(await rejected.json()).toEqual({ error: "profile_changed" })
+  expect(calls).toBe(0)
+  expect(service.store.creationReceipt(id)).toEqual({ state: "missing", id })
+
+  current = original
+  const pending = Promise.resolve(write(payload))
+  try {
+    expect(await Promise.race([entered.then(() => true), pending.then(() => false)])).toBe(true)
+    current = replacement
+  } finally {
+    releasePreflight()
+  }
+  const stale = await pending
+  expect(stale.status).toBe(409)
+  expect(await stale.json()).toEqual({ error: "profile_changed" })
+  expect(service.store.jobs().jobs).toEqual([])
+
+  // A separate confirmation against the newly selected backend can save normally.
+  const confirmedId = "28c13607-667f-49c6-9ce3-ece4bc66e690"
+  const confirmed = await write({ ...payload, creationId: confirmedId, expectedBackend: replacement.identity })
+  expect(confirmed.status).toBe(200)
+  expect(service.store.jobDetail(confirmedId).definition.backendIdentity).toEqual(replacement.identity)
+  expect(service.store.history(confirmedId)).toEqual([])
+})
+
 test("AC-SCHED-019: newest accepted run is in the first page despite matching timestamps", async () => {
   const store = new ScheduleStore(":memory:")
   const service = new ScheduleService(store, {

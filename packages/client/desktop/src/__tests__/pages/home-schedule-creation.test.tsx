@@ -2,11 +2,12 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom"
 import { beforeEach, expect, test, vi } from "vitest"
+import { APP_BRAND } from "@/lib/brand"
 import { DraftProvider } from "@/lib/draft-context"
 import { HomePage } from "@/pages/Home"
 
 const fixture = vi.hoisted(() => ({
-  status: vi.fn(), preview: vi.fn(), create: vi.fn(), creation: vi.fn(), useWorkspace: vi.fn(),
+  status: vi.fn(), preview: vi.fn(), create: vi.fn(), creation: vi.fn(), abandonCreation: vi.fn(), useWorkspace: vi.fn(),
   createSession: vi.fn(), prompt: vi.fn(), attachmentItems: [] as { id: string; filename: string }[],
 }))
 vi.mock("@/lib/desktop-runtime", () => ({ isNativeDesktop: () => true }))
@@ -14,7 +15,8 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => true) }))
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }) }))
 vi.mock("@/lib/config-context", () => ({ useConfig: () => ({ config: { apiBaseUrl: "auto" } }) }))
 vi.mock("@/lib/scheduling-client", async (original) => ({ ...await original<typeof import("@/lib/scheduling-client")>(),
-  schedulingClient: { status: fixture.status, preview: fixture.preview, create: fixture.create, creation: fixture.creation },
+  schedulingClient: { status: fixture.status, preview: fixture.preview, create: fixture.create,
+    creation: fixture.creation, abandonCreation: fixture.abandonCreation },
 }))
 vi.mock("@/lib/workspace-context", () => ({ useWorkspace: fixture.useWorkspace }))
 vi.mock("@/lib/sessions-context", () => ({ useSessionsContext: () => ({ createSession: fixture.createSession }) }))
@@ -42,8 +44,11 @@ vi.mock("@/components/chat", async () => ({
 }))
 
 const workspace = "/fixture/workspace"
+const managedBackend = { kind: "managed", brandId: APP_BRAND.brandId }
 const nextDue = Date.UTC(2040, 0, 5, 9)
 const request = "创建定时任务：每个工作日9点点，生成日报并发送到测试群"
+const screenshotInstruction = "使用现有技能，做个新闻速览/日报发送到我钉钉的TechNews早知道这个群"
+const screenshotRequest = `每个工作日早上9点，${screenshotInstruction}`
 
 function Destination() {
   const location = useLocation()
@@ -62,17 +67,102 @@ function openHome(input: string) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  fixture.create.mockReset()
+  fixture.creation.mockReset()
+  fixture.abandonCreation.mockReset()
   localStorage.clear()
   fixture.attachmentItems = []
   fixture.useWorkspace.mockReturnValue({ workspacePath: workspace })
   fixture.createSession.mockResolvedValue({ id: "ses_fixture", directory: workspace })
   fixture.prompt.mockResolvedValue(undefined)
-  fixture.status.mockResolvedValue({ state: "ready", supportedModes: ["opencode"], supportsCreationId: true })
+  fixture.status.mockResolvedValue({ state: "ready", supportedModes: ["opencode"], supportsCreationId: true, supportsCreationRecovery: true })
   fixture.preview.mockResolvedValue({ nextDue })
   fixture.create.mockImplementation(async (_definition, id: string) => ({
     state: "saved", id, version: 1, title: "生成日报并发送到测试群", timeZone: "UTC", enabled: true, nextDue, autoPaused: false,
   }))
   fixture.creation.mockImplementation(async (id: string) => ({ state: "missing", id }))
+  fixture.abandonCreation.mockImplementation(async (id: string) => ({ state: "deleted", id }))
+})
+
+test("AC-SCHED-032/033: Home previews the screenshot request and creates once despite a lost receipt", async () => {
+  fixture.create.mockRejectedValueOnce("scheduler_unavailable")
+  fixture.creation.mockImplementationOnce(async (id: string) => ({
+    state: "saved", id, version: 1, title: screenshotInstruction, timeZone: "UTC", enabled: true, nextDue, autoPaused: false,
+  }))
+  const composer = openHome(screenshotRequest)
+  const create = await screen.findByRole("button", { name: "schedule.home.create" })
+  await waitFor(() => expect(create).toBeEnabled())
+  expect(screen.getAllByText(screenshotInstruction).length).toBeGreaterThan(0)
+  expect(fixture.preview).toHaveBeenCalledWith({
+    kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00", timeZone: expect.any(String),
+  })
+
+  await act(async () => {
+    fireEvent.compositionStart(composer)
+    fireEvent.keyDown(composer, { key: "Enter", isComposing: true })
+    fireEvent.compositionEnd(composer)
+  })
+  composer.focus()
+  await userEvent.keyboard("{Enter}{Enter}")
+  expect(composer).toHaveValue(screenshotRequest)
+  expect(fixture.createSession).not.toHaveBeenCalled()
+  expect(fixture.prompt).not.toHaveBeenCalled()
+  expect(fixture.create).not.toHaveBeenCalled()
+
+  fireEvent.click(create)
+  expect(await screen.findByText("schedule.home.unknown")).toBeVisible()
+  expect(composer).toHaveValue(screenshotRequest)
+  const id = fixture.create.mock.calls[0][1]
+  fireEvent.click(screen.getByRole("button", { name: "schedule.home.retry" }))
+  expect(await screen.findByText("schedule.home.created")).toBeVisible()
+  expect(fixture.creation).toHaveBeenCalledExactlyOnceWith(id)
+  expect(fixture.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    workspace, model: "fixture/model", prompt: screenshotInstruction,
+    schedule: expect.objectContaining({ kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00" }),
+  }), expect.any(String), managedBackend)
+  expect(composer).toHaveValue("")
+  expect(fixture.prompt).not.toHaveBeenCalled()
+})
+
+test("AC-SCHED-034: explicitly sending the preview as ordinary chat preserves the original text", async () => {
+  openHome(screenshotRequest)
+  await userEvent.click(await screen.findByRole("button", { name: "schedule.sendAsChat" }))
+
+  expect(fixture.prompt).toHaveBeenCalledExactlyOnceWith("ses_fixture", screenshotRequest, expect.any(Object))
+  expect(fixture.create).not.toHaveBeenCalled()
+})
+
+test("AC-SCHED-034: an unavailable scheduler keeps the screenshot request without sending or saving", async () => {
+  fixture.status.mockResolvedValue({ state: "unavailable" })
+  const composer = openHome(screenshotRequest)
+  expect(await screen.findByText("schedule.reason.scheduler_unavailable")).toBeVisible()
+
+  await act(async () => fireEvent.keyDown(composer, { key: "Enter" }))
+
+  expect(composer).toHaveValue(screenshotRequest)
+  expect(fixture.createSession).not.toHaveBeenCalled()
+  expect(fixture.prompt).not.toHaveBeenCalled()
+  expect(fixture.create).not.toHaveBeenCalled()
+})
+
+test("AC-SCHED-036: cancelling an unknown creation retains the Home draft for a new confirmation", async () => {
+  fixture.create.mockRejectedValueOnce("scheduler_unavailable")
+  const composer = openHome(screenshotRequest)
+  const create = await screen.findByRole("button", { name: "schedule.home.create" })
+  await waitFor(() => expect(create).toBeEnabled())
+  fireEvent.click(create)
+  const cancel = await screen.findByRole("button", { name: "schedule.home.cancelCreation" })
+  const originalId = fixture.create.mock.calls[0][1]
+  fireEvent.click(cancel)
+  expect(await screen.findByText("schedule.home.cancelled")).toBeVisible()
+  expect(fixture.abandonCreation).toHaveBeenCalledExactlyOnceWith(originalId)
+  expect(fixture.create).toHaveBeenCalledTimes(1)
+  expect(composer).toHaveValue(screenshotRequest)
+
+  fireEvent.click(await screen.findByRole("button", { name: "schedule.home.create" }))
+  expect(await screen.findByText("schedule.home.created")).toBeVisible()
+  expect(fixture.create.mock.calls[1][1]).not.toBe(originalId)
+  expect(fixture.prompt).not.toHaveBeenCalled()
 })
 
 test("AC-SCHED-029: only the dedicated keyboard-activated Home action creates a complete schedule", async () => {
@@ -96,7 +186,7 @@ test("AC-SCHED-029: only the dedicated keyboard-activated Home action creates a 
   await waitFor(() => expect(fixture.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     workspace, model: "fixture/model", prompt: "生成日报并发送到测试群",
     schedule: expect.objectContaining({ kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00" }),
-  }), expect.any(String)))
+  }), expect.any(String), managedBackend))
   expect(await screen.findByText("schedule.home.created")).toBeVisible()
   expect(composer).toHaveValue("")
 })
@@ -146,18 +236,18 @@ test.each([
 
   fireEvent.click(create)
   await waitFor(() => expect(fixture.create).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ prompt: instruction }), expect.any(String),
+    expect.objectContaining({ prompt: instruction }), expect.any(String), managedBackend,
   ))
 })
 
 test.each([
   ["attachments", "schedule.home.attachments"], ["workspace", "workspace_unavailable"],
-  ["unavailable", "schedule.reason.scheduler_unavailable"], ["old scheduler", "schedule.home.unsupported"],
+  ["unavailable", "schedule.reason.scheduler_unavailable"], ["old scheduler", "schedule.creationUnsupported"],
 ])("AC-SCHED-029: explicit scheduling preserves the source when blocked by %s", async (blocker, message) => {
   if (blocker === "attachments") fixture.attachmentItems = [{ id: "fixture", filename: "notes.txt" }]
   if (blocker === "workspace") fixture.useWorkspace.mockReturnValue({ workspacePath: null })
   if (blocker === "unavailable") fixture.status.mockResolvedValue({ state: "unavailable" })
-  if (blocker === "old scheduler") fixture.status.mockResolvedValue({ state: "ready", supportedModes: ["opencode"] })
+  if (blocker === "old scheduler") fixture.status.mockResolvedValue({ state: "ready", supportedModes: ["opencode"], supportsCreationId: true })
 
   const composer = openHome(request)
   expect(await screen.findByText(message, { exact: false })).toBeVisible()
@@ -168,11 +258,14 @@ test.each([
 })
 
 test.each([
+  "每天9点发送日报",
+  "每个工作日早上9点，我会使用现有技能做新闻速览",
+  "每个工作日早上9点，运行备份脚本，用 launchd 调度",
   "创建定时任务：每天9点发送日报。只做个示例，别真的创建。",
   "创建定时任务：每天9点发送日报，可以吗？",
   "“创建定时任务：每天9点发送日报”",
   "不要创建定时任务：每天9点发送日报",
-])("AC-SCHED-029: discussion and negation follow ordinary chat (%s)", async (input) => {
+])("AC-SCHED-029/034: ordinary input or an optional preview keeps Home Send (%s)", async (input) => {
   const composer = openHome(input)
   expect(screen.queryByRole("button", { name: "schedule.home.create" })).not.toBeInTheDocument()
   await act(async () => fireEvent.keyDown(composer, { key: "Enter" }))
@@ -208,6 +301,8 @@ test("AC-SCHED-031: an unknown result blocks an unkeyed draft and retries the sa
   expect(screen.queryByRole("button", { name: "schedule.fromChat" })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "schedule.home.retry" }))
   expect(await screen.findByText("schedule.home.created")).toBeVisible()
+  expect(fixture.creation).toHaveBeenCalledExactlyOnceWith(firstCall[1])
+  expect(fixture.creation.mock.invocationCallOrder[0]).toBeLessThan(fixture.create.mock.invocationCallOrder[1])
   expect(fixture.create.mock.calls[1]).toEqual(firstCall)
   expect(composer).toHaveValue("每天9点发送日报")
 })

@@ -169,7 +169,7 @@ describe("Session routing while the native Team registry restores", () => {
     act(() => addTeam({ ...team, members: ["acp:helper"] }))
     expect(observeScheduleSource).toHaveBeenLastCalledWith({
       text, workspace: "/ws", agentId: "opencode:default", mode: { kind: "team", memberIds: ["acp:helper"] },
-      model: "opencode/big-pickle", sourceKey: sessionDraftKey("existing"), available: true,
+      model: "opencode/big-pickle", sourceKey: sessionDraftKey("existing"), available: true, hasFiles: false,
     })
     await act(() => shortcut())
     expect(openScheduleOnSend).toHaveBeenCalledOnce()
@@ -187,7 +187,7 @@ describe("Session routing while the native Team registry restores", () => {
 
     expect(observeScheduleSource).toHaveBeenLastCalledWith({
       text: "preserved task", workspace: "/own-session-workspace", agentId: "acp:helper", mode: { kind: "single" },
-      model: undefined, sourceKey: sessionDraftKey("existing"), available: true,
+      model: undefined, sourceKey: sessionDraftKey("existing"), available: true, hasFiles: false,
     })
     await act(() => shortcut())
     expect(openScheduleOnSend).toHaveBeenCalledOnce()

@@ -584,3 +584,36 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 在上述待提交版本工作区运行冻结依赖安装、`turbo run typecheck`、桌面 `vitest run`、六个定时服务套件及 `bun test scripts/release-ci.test.ts`，分别通过依赖锁、9 个包、127 个测试文件共 1295 项、50 项及 10 项。文档及需求追踪检查通过。需监听回环端口及检查进程的套件在具备本机权限后复验。Rust 并行运行有一项既有动态端口可用性断言失败，使用 `cargo test --locked --lib -- --test-threads=1` 在同一工作区复跑，201 项通过。
 
 [PR #39 检查](https://github.com/zhgqwx-del/ultrawork/pull/39/checks)记录版本候选的三平台 CI。[发布流水线](https://github.com/zhgqwx-del/ultrawork/actions/workflows/release.yml?query=branch%3Av0.3.17)按合入提交上的版本标签构建验证两个品牌共 12 个安装包，核对大小、SHA-256、macOS Developer ID、公证和最低系统版本后由 [GitHub Release](https://github.com/zhgqwx-del/ultrawork/releases/tag/v0.3.17)提供下载。候选运行证据及实际设备覆盖边界见[复核修复验收](#独立复核后的修复验收)。
+
+## 聊天分流和确认修复
+
+本轮验收覆盖 [AC-SCHED-032](../../specs/scheduled-task-creation/spec.md#ac-sched-032)、[AC-SCHED-033](../../specs/scheduled-task-creation/spec.md#ac-sched-033) 和 [AC-SCHED-034](../../specs/scheduled-task-creation/spec.md#ac-sched-034)。受测内容为 `c44346d22ee9fdf8a3316e80353ec41811b490a9` 加本轮未提交修改，环境为 macOS arm64、Bun 1.3.12。用户已在诊断讨论确认范围，基线和未刷新远端的说明见[变更记录](change.md#聊天分流和确认修复)。
+
+| 检查 | 实际结果 |
+| --- | --- |
+| 实现前的桌面回归 | 意图和 Home 套件 6 项按预期失败，原句进入普通发送，已有会话的旧判据接受了带示例或否定的句子。创建恢复回归定位到会话草稿的普通保存缺少固定 ID，以及跨路由恢复缺少提交来源。打开预览后的隐式表单提交回归也在旧代码失败。 |
+| Chrome 基线对照 | 将最终端到端用例放到 `c44346d2` 的隔离副本，沿用同一浏览器、二进制与依赖。32 项既有断言通过，首次等待截图原句的首页工作日预览超时，命令退出码为 1。 |
+| Chrome 完整流程 | 在桌面包运行 `bun run e2e:sidebar-extensions`，50 项通过，其中 AC-SCHED-032 至 034 在首页和已有会话各验证一次。两处原句都预览周一至周五 09:00，确认前零写入。丢弃已提交的回执后按同一 ID 查询，只产生一条任务。推进到期后 OpenCode 只执行一轮，从对应任务历史打开同一会话并看到回复。示例对照各发送一次普通消息。 |
+| 工作区类型检查 | `bun run --bun turbo run typecheck` 9/9 通过。 |
+| 工作区测试 | `bun run --bun turbo run test --continue --output-logs=errors-only` 13/13 通过，桌面 127 个文件共 1316 项通过，ACP 255 项通过。默认沙箱限制回环地址监听，放行本地测试端口后通过。 |
+| Tauri 本机回归 | 在桌面 `src-tauri` 运行 `cargo test --locked --offline --lib -- --test-threads=1`，201 项通过。 |
+| 桌面前端构建 | 桌面包 `bun run build` 通过。Vite 报告混合导入和分块大小提示。 |
+| 文档和规格追踪 | `bun run --bun scripts/check-docs.ts` 与 `python3 -B scripts/check_traceability.py` 通过。规格追踪覆盖 2 份规格、7 项需求和 13 个场景。 |
+
+浏览器验收使用真实 OpenCode、生产调度路由、内存 SQLite 和本机确定性模型，以测试桥接 Tauri IPC 和可控时钟。连接器不参与投递。本次尚未复验实际安装包的原生 WebView，也未在 Windows 或 Linux 上运行端到端验证。存量系统任务及其历史沿用原调度器。
+
+## 编辑、回执恢复和分流复核修复验收
+
+用户确认修复复核发现的问题。以 `codex/scheduled-task-creation` 的 `c44346d22ee9fdf8a3316e80353ec41811b490a9` 加原有聊天创建改动为对照。最终验证使用同一 HEAD 上的未提交修复，环境为 macOS 15.8.3 arm64、Bun 1.3.12。
+
+| 场景 | 实现前对照 | 修复后 |
+| --- | --- | --- |
+| [AC-SCHED-035](../../specs/scheduled-task-creation/spec.md#ac-sched-035) | 新建 B 和编辑已保存 B 时，点击旧回执仍显示 B 的指令。保存路径读取的是 A 的 ID。 | 两种情况下均显示 A 的定义，保存仅更新 A 的 ID 和版本。管理页及交接套件 8 项通过。 |
+| [AC-SCHED-036](../../specs/scheduled-task-creation/spec.md#ac-sched-036) | 原提交的确定失败无法安全结束核对，切换后端后重试会再次提交。旧调度路由对封存与后端身份参数返回 `400`。取消回执丢失后仍可能走创建重试。 | 先查原 ID，已提交时取回原任务。未提交时只在原 ID 得到服务端封存后结束待核对。验证迟到请求、失效成员、后端切换、取消回执丢失、已保存对照和服务重启。首页与创建恢复共 61 项通过，调度服务、账本、时间三套件共 43 项通过。 |
+| [AC-SCHED-037](../../specs/scheduled-task-creation/spec.md#ac-sched-037) | 包含 URL 查询的委托被当作问句，明确超长委托和带引号或行内代码的系统命令被错误分流。 | URL 原文保留，超长明确委托显示限制提示。显式系统调度请求走普通聊天，查询调度器日志仍可预览。聊天意图、草稿入口和句子解析共 202 项通过。 |
+
+- `bun run --bun turbo run typecheck test --continue --force --output-logs=errors-only` 17/17 通过，包含桌面 127 个文件共 1353 项、ACP 257 项。原生 Rust `cargo test --locked --offline --lib -- --test-threads=1` 通过 201 项。两份安装验收脚本严格类型检查和发布契约 10 项通过。繁体字典、项目文档、2 份规格共 7 项需求和 16 个场景的追踪通过。
+- 同一端到端脚本在 Chrome 与 WebKit 上各通过 52 项。真实 Vite、OpenCode、调度路由和内存 SQLite 配合可控时钟及 Tauri IPC 桥接。两入口均验证截图原句、明确确认、丢回执后仍只有一个任务、到期仅一轮、历史打开原会话及普通消息发送。另验证从另一表单打开回执和取消后迟到请求无法登记。先前 Chrome 历史、WebKit 首页预览各出现一次等待超时，独立复跑通过。
+- 在隔离副本重新构建本地 arm64 macOS 调试 `.app`，临时复制到含中文和空格的安装、用户、工作区及数据路径。原生宿主成功启动随包四个侧车，运行时解析动态端口与数据目录。持久化任务到期仅运行一次，其历史中的原会话返回确定性结果。测试结束后验证宿主和四个侧车均退出。该调试包使用临时 ad-hoc 签名。
+- 使用同一调试包的四个侧车运行 `scripts/verify-brand-sidecars.ts --schedules --binaries-dir … --rollback-acp …`，26 项通过。包括 OpenCode 与 ACP 单 Agent、两类 Team 的实际调度和委派、回执去重、切换后端拒绝后封存、重启后迟到请求仍被挡住，以及 `v0.3.16` ACP 重开 schema 11 账本后读取、编辑和运行。官方旧 DMG 的 SHA-256 与前次验收的 `4590547762281b601f9b9fc422cb7677c6e907055a6dfbcc7433d970f81e5038` 相符，提取 arm64 切片并临时 ad-hoc 签名供隔离探针运行。初次探针误选了带新能力的候选包，直接编译的探针对照还出现一次 `connection_failed`。更换准确旧版对照并使用实际随包二进制后通过。
+- 新 ACP 已编译为 Windows x64 PE 和 Linux x64、arm64 ELF。本轮候选的 Windows、Linux 原生安装运行、三平台 CI 及正式签名安装包留待提交后的发行验证。模型使用本机替身，实际消息渠道和存量 `launchd` 任务不参与验收。

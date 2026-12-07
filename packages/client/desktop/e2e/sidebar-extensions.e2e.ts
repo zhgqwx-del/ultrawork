@@ -13,12 +13,17 @@
 //
 // Run BOTH engines: Chromium = Windows WebView2 family, WebKit = macOS/Linux
 // WKWebView — the feature ships to all three.
-// Needs: built opencode binary (no model key — no prompt is ever sent).
+// Needs: built OpenCode binary. Executions use a loopback model fixture.
+import assert from "node:assert/strict"
 import { chromium, webkit, type Browser, type Page } from "playwright-core"
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createApiClient } from "@agent/api-client"
 import { DEFAULT_BRAND } from "@agent/brand"
+import { brandModelFixture } from "../../../../scripts/brand-model-fixture"
+import { observeOpenCodeRun } from "../../../agent/acp-client/src/scheduling/observe-opencode-run"
+import { prepareOpenCodeTurn } from "../../../agent/acp-client/src/scheduling/prepare-opencode-turn"
 import { ScheduleService } from "../../../agent/acp-client/src/scheduling/schedule-service"
 import { ScheduleStore } from "../../../agent/acp-client/src/scheduling/schedule-store"
 import { createSchedulingRoutes } from "../../../agent/acp-client/src/scheduling/schedule-routes"
@@ -56,32 +61,48 @@ async function poll(label: string, fn: () => Promise<boolean>, ms = 60000) {
 
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "sidebar-extensions-e2e-")))
 const ws = join(tmp, "ws"); mkdirSync(ws, { recursive: true })
-mkdirSync(join(tmp, ".config/ultrawork"), { recursive: true })
-writeFileSync(join(tmp, ".config/ultrawork/opencode.json"), JSON.stringify({
-  model: "myqwen/qwen3.7-max",
-  provider: { myqwen: { name: "MyQwen", npm: "@ai-sdk/openai-compatible", options: { baseURL: "https://example.invalid/v1", apiKey: "unused-no-prompt-sent" }, models: { "qwen3.7-max": { id: "qwen3.7-max", name: "Qwen3.7 Max", tool_call: true } } } },
-}))
+const configRoot = join(tmp, ".config", DEFAULT_BRAND.namespace)
+mkdirSync(configRoot, { recursive: true })
 const env = {
   HOME: tmp, XDG_CONFIG_HOME: join(tmp, ".config"), XDG_DATA_HOME: join(tmp, ".local/share"),
   XDG_CACHE_HOME: join(tmp, ".cache"), XDG_STATE_HOME: join(tmp, ".local/state"),
   OPENCODE_TEST_HOME: tmp, OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
-  OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+  OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
 }
 const auth = "Basic " + Buffer.from(`opencode:${PW}`).toString("base64")
 const titles = ["Plan the next release", "Review weekly notes"] as const
-const clock = Date.UTC(2040, 0, 2)
+const taskBody = "使用现有技能，做个新闻速览/日报发送到我钉钉的TechNews早知道这个群"
+const feedbackSentence = `每个工作日早上9点，${taskBody}`
+let clock = Date.UTC(2040, 0, 2)
 const scheduleStore = new ScheduleStore(":memory:")
 const scheduler = new ScheduleService(scheduleStore, {
   availabilityIssue: () => null,
   now: () => clock,
-  prepare: async () => { throw new Error("UI acceptance cannot start a model turn") },
-  reconcile: async () => undefined,
+  routing: { current: () => profile, resolve: () => profile },
+  prepare: (definition) => {
+    assert.equal(definition.prompt, taskBody)
+    return prepareOpenCodeTurn(definition, profile)
+  },
+  reconcile: (run) => {
+    assert(run.session_id && run.message_id)
+    return observeOpenCodeRun(api, run.session_id, run.message_id)
+  },
 })
 const controlToken = "a".repeat(64)
 const scheduleRoutes = createSchedulingRoutes(scheduler, controlToken)
 let temporarilyUnavailableTask: string | undefined
+let discardNextCreationReceipt = false
+let holdNextCreation = false
+let heldCreation: Record<string, unknown> | undefined
+const creationWrites: unknown[] = []
+const creationLookups: unknown[] = []
 
 async function schedulingFixture({ operation, payload }: { operation: string; payload?: Record<string, unknown> }) {
+  if (operation === "save" && payload?.creationId && holdNextCreation) {
+    holdNextCreation = false
+    heldCreation = payload
+    throw new Error("The original creation has not reached the ledger")
+  }
   if (operation === "job" && temporarilyUnavailableTask && payload?.jobId === temporarilyUnavailableTask) {
     temporarilyUnavailableTask = undefined
     throw new Error("scheduler_unavailable")
@@ -100,7 +121,15 @@ async function schedulingFixture({ operation, payload }: { operation: string; pa
     method, headers: { "X-Ultrawork-Schedule-Control": controlToken },
     ...(method !== "GET" && { body: JSON.stringify(payload) }),
   })
-  if (!response.ok) throw new Error(`Scheduling fixture returned ${response.status}: ${route}`)
+  if (!response.ok) throw new Error(`Scheduling fixture returned ${response.status} for ${method} ${route}: ${await response.text()}`)
+  if (operation === "save" && payload?.creationId) {
+    creationWrites.push(payload.creationId)
+    if (discardNextCreationReceipt) {
+      discardNextCreationReceipt = false
+      throw new Error("The receipt was dropped after the ledger write")
+    }
+  }
+  if (operation === "job" && payload?.creation === true) creationLookups.push(payload.jobId)
   return response.json()
 }
 
@@ -126,15 +155,47 @@ async function activeSettingsSection(page: Page): Promise<string | null> {
 }
 
 let browser: Browser | undefined
+let offlineModel: ReturnType<typeof brandModelFixture> | undefined
+let scheduledPrompts = 0
 let allPass = true
 // Own every endpoint the test can reach so it can run alongside a desktop app.
 const reserve = () => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("fixture", { status: 503 }) })
 const opencodeReservation = reserve()
 const viteReservation = reserve()
-const auxiliary = reserve()
+const auxiliary = Bun.serve({
+  hostname: "127.0.0.1", port: 0,
+  fetch(request) {
+    if (new URL(request.url).pathname !== "/orchestration/team/sessions") return new Response("fixture", { status: 503 })
+    // The Session composer stays disabled until it has the authoritative Team registry.
+    const headers = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization",
+    }
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers })
+    if (request.method === "GET") return Response.json({ sessions: [] }, { headers })
+    return new Response(null, { status: 405, headers })
+  },
+})
 const ports = { opencode: opencodeReservation.port!, gateway: auxiliary.port!, knowledge: auxiliary.port!, acp: auxiliary.port! }
 const origin = `http://127.0.0.1:${viteReservation.port}`
+const profile = {
+  identity: { kind: "managed" as const, brandId: DEFAULT_BRAND.brandId },
+  connection: { baseUrl: `http://127.0.0.1:${ports.opencode}`, username: "opencode", password: PW },
+  configRoot,
+}
+const api = createApiClient({ ...profile.connection, workingDirectory: ws })
 try {
+  offlineModel = brandModelFixture(() => ws, (_, userMessages) => {
+    if (JSON.stringify(userMessages).includes(taskBody)) scheduledPrompts++
+  })
+  writeFileSync(join(configRoot, "opencode.json"), JSON.stringify({
+    plugin: [], share: "disabled", autoupdate: false, model: "brand-probe/offline", small_model: "brand-probe/offline",
+    provider: { "brand-probe": { name: "Offline", npm: "@ai-sdk/openai-compatible",
+      options: { baseURL: `http://127.0.0.1:${offlineModel.server.port}/${DEFAULT_BRAND.brandId}/v1`, apiKey: "offline-fixture" },
+      models: { offline: { id: "offline", name: "Offline", tool_call: true } }, whitelist: ["offline"],
+    } },
+  }))
   opencodeReservation.stop()
   spawn([OPENCODE, "serve", "--port", String(ports.opencode)], { ...env, OPENCODE_SERVER_PASSWORD: PW, OPENCODE_APP_NAME: "ultrawork" }, ws)
   await poll("opencode", async () => (await fetch(`http://127.0.0.1:${ports.opencode}/global/health`, { headers: { authorization: auth } })).ok)
@@ -274,7 +335,12 @@ try {
   }
   await page.unroute(ordinaryPromptRoute)
   await composer.fill(originalSentence)
-  await poll("a complete explicit plan provides a ready Create and enable button", () => createEnabled.isEnabled(), 5000)
+  try {
+    await poll("a complete explicit plan provides a ready Create and enable button", () => createEnabled.isEnabled(), 5000)
+  } catch (error) {
+    const preview = page.getByRole("region", { name: "Scheduled task preview" })
+    throw new Error(`${(error as Error).message}: ${(await preview.getByRole("status").allTextContents()).join(" / ")}`)
+  }
   for (const [entry, source] of [["Review or edit", originalSentence], ["Set as scheduled task", implicitSentence]]) {
     await composer.fill(source)
     await page.getByRole("button", { name: entry, exact: true }).click()
@@ -391,6 +457,146 @@ try {
   await page.mouse.move(800, 300)
   const sessionPageBackground = await newTaskBackground()
   allPass = check("AC-SCHED-028: New Task stays idle on an existing session", sessionPageBackground === normalBackground, sessionPageBackground) && allPass
+
+  // The earlier UI cases check editing and draft saves without running either task.
+  for (const job of scheduleStore.jobs().jobs) {
+    if (job.enabled) scheduleStore.setEnabled(job, false, clock)
+  }
+  assert(expectedSession, "The existing conversation should have been loaded")
+  const ordinaryMessages: unknown[] = []
+  await page.route(ordinaryPromptRoute, async (route) => {
+    if (route.request().method() !== "POST") return route.continue()
+    ordinaryMessages.push(route.request().postDataJSON())
+    await route.fulfill({ status: 204 })
+  })
+  for (const entry of ["Home", "Session"] as const) {
+    await page.goto(`${origin}${entry === "Home" ? "/" : `/session/${expectedSession}`}`, { waitUntil: "domcontentloaded" })
+    const input = page.getByPlaceholder(entry === "Home" ? "Ask anything…" : /^Reply…/)
+    const jobsBefore = new Set(scheduleStore.jobs().jobs.map(({ id }) => id))
+    const runsBefore = scheduleStore.history().length
+    const promptsBefore = scheduledPrompts
+    const ordinaryBefore = ordinaryMessages.length
+    const writesBefore = creationWrites.length
+    const lookupsBefore = creationLookups.length
+    await input.fill(feedbackSentence)
+    // On a cold session route, reply can be available before its workspace is loaded.
+    if (entry === "Session") {
+      await page.getByRole("button", { name: "Set as scheduled task", exact: true }).waitFor()
+    }
+    await input.press("Enter")
+
+    if (entry === "Home") {
+      const preview = page.getByRole("region", { name: "Scheduled task preview" })
+      try {
+        await preview.getByText("Every Mon, Tue, Wed, Thu, Fri at 09:00 · Asia/Shanghai", { exact: true }).waitFor()
+      } catch (error) {
+        throw new Error(`Home preview at ${page.url()} with input ${await input.inputValue()}: ${await preview.allTextContents()}`, { cause: error })
+      }
+      assert.equal(await input.inputValue(), feedbackSentence)
+      assert(await preview.getByText(taskBody, { exact: true }).count() > 0)
+    } else {
+      await form.getByText("Monday–Friday at 09:00 · Asia/Shanghai", { exact: true }).waitFor()
+      assert.equal(await sentence.inputValue(), feedbackSentence)
+      assert.equal(await instruction.inputValue(), taskBody)
+    }
+    assert.equal(ordinaryMessages.length, ordinaryBefore)
+    assert.equal(scheduleStore.jobs().jobs.length, jobsBefore.size)
+    assert.equal(scheduleStore.history().length, runsBefore)
+    check(`AC-SCHED-032: ${entry} previews the reported sentence`, true, "whole instruction, weekday 09:00, zero writes or ordinary messages")
+
+    discardNextCreationReceipt = true
+    const confirm = page.getByRole("button", { name: entry === "Home" ? "Create and enable" : "Save and enable", exact: true })
+    await confirm.click()
+    await page.getByRole("button", { name: "Check again", exact: true }).click()
+    await page.getByText("Scheduled task created.", { exact: true }).waitFor()
+    const [job, ...duplicates] = scheduleStore.jobs().jobs.filter(({ id }) => !jobsBefore.has(id))
+    assert(job && job.nextDue !== null && job.enabled)
+    assert.deepEqual(duplicates, [])
+    assert.deepEqual(creationWrites.slice(writesBefore), [job.id])
+    assert.deepEqual(creationLookups.slice(lookupsBefore), [job.id])
+    assert.deepEqual(scheduleStore.history(job.id), [])
+    assert.equal(scheduledPrompts, promptsBefore)
+    const definition = scheduleStore.jobDetail(job.id).definition
+    assert.equal(definition.prompt, taskBody)
+    assert.equal(definition.workspace, ws)
+    assert.deepEqual(definition.schedule, { kind: "weekly", timeZone: "Asia/Shanghai", time: "09:00", days: [1, 2, 3, 4, 5] })
+
+    if (entry === "Session") {
+      await page.getByRole("button", { name: "Create task", exact: true }).click()
+      await sentence.fill("每天早上8点提醒我整理另一个测试项目")
+      assert.equal(await instruction.inputValue(), "提醒我整理另一个测试项目")
+      await page.getByRole("link", { name: "View task", exact: true }).click()
+      const editor = page.getByRole("form", { name: "Edit task" })
+      const originalInstruction = editor.getByRole("textbox", { name: /Instructions/ })
+      assert.equal(await originalInstruction.inputValue(), taskBody)
+      await editor.getByRole("button", { name: "Save changes", exact: true }).click()
+      await poll("the edit saves the selected task", async () => scheduleStore.jobDetail(job.id).version === job.version + 1, 5000)
+      assert.deepEqual(scheduleStore.jobDetail(job.id).definition, definition)
+      check("AC-SCHED-035: View task loads its own definition from another editor", true, "the enabled task retained its instruction")
+    }
+
+    clock = job.nextDue
+    await poll(`${entry} scheduled run finishes in the isolated OpenCode worker`, async () => {
+      await scheduler.tick()
+      const [run] = scheduleStore.history(job.id)
+      return !!run && !["queued", "starting", "submitted"].includes(run.state)
+    }, 20_000)
+    const [run, ...duplicateRuns] = scheduleStore.history(job.id)
+    assert.deepEqual(duplicateRuns, [])
+    assert.equal(run?.state, "completed", `Unexpected scheduled outcome: ${run?.reason}`)
+    assert(run?.session_id)
+    assert.equal(run.scheduled_at, clock)
+    assert.equal(scheduledPrompts, promptsBefore + 1)
+
+    // Reload the renderer and use the actual task's history navigation.
+    await page.goto(`${origin}${SCHEDULED_TASKS_PATH}`, { waitUntil: "domcontentloaded" })
+    const taskCard = page.locator(`article[aria-labelledby="schedule-task-${job.id}"]`)
+    await taskCard.getByRole("button", { name: "Run history", exact: true }).click()
+    await page.waitForURL((url) => url.searchParams.get("jobId") === job.id)
+    const runHistory = page.getByRole("region", { name: /^Run history/ })
+    try {
+      await runHistory.getByText("Completed", { exact: true }).waitFor()
+      assert.equal(await runHistory.getByRole("listitem").count(), 1)
+    } catch (error) {
+      throw new Error(`${entry} filtered history at ${page.url()}: ${await page.locator("main").innerText()}`, { cause: error })
+    }
+    await runHistory.getByRole("button", { name: "Open chat", exact: true }).click()
+    await page.waitForURL(`**/session/${run.session_id}`)
+    await page.getByText(`${DEFAULT_BRAND.brandId}-opencode-single-ok`, { exact: true }).waitFor()
+    check(`AC-SCHED-033: ${entry} confirms once and history opens the corresponding run`, true, "lost receipt reconciled by task ID; one due OpenCode turn")
+    scheduleStore.setEnabled(scheduleStore.jobDetail(job.id), false, clock)
+
+    // A negative control through the same entry must still issue a chat message.
+    await page.goto(`${origin}${entry === "Home" ? "/" : `/session/${expectedSession}`}`, { waitUntil: "domcontentloaded" })
+    const ordinary = "创建定时任务：每天9点发送日报。只是示例。"
+    await input.fill(ordinary)
+    await input.press("Enter")
+    await poll(`${entry} ordinary chat sends`, async () => ordinaryMessages.length > ordinaryBefore, 5000)
+    assert.equal(ordinaryMessages.length, ordinaryBefore + 1)
+    assert(JSON.stringify(ordinaryMessages.at(-1)).includes(ordinary))
+    assert.equal(scheduleStore.jobs().jobs.length, jobsBefore.size + 1)
+    assert.equal(scheduleStore.history().length, runsBefore + 1)
+    check(`AC-SCHED-034: ${entry} sends the example as ordinary chat`, true, "one ordinary prompt and no added scheduled entries")
+  }
+  assert.deepEqual(offlineModel.failures, [])
+
+  await page.goto(origin, { waitUntil: "domcontentloaded" })
+  const draftForRecovery = "创建定时任务：每天9点整理测试日报"
+  await page.getByPlaceholder("Ask anything…").fill(draftForRecovery)
+  const existingJobs = scheduleStore.jobs().jobs.length
+  holdNextCreation = true
+  await page.getByRole("button", { name: "Create and enable", exact: true }).click()
+  await page.getByRole("button", { name: "Cancel pending creation" }).click()
+  await page.getByText("Pending creation cancelled. The draft is still available.", { exact: true }).waitFor()
+  assert(heldCreation)
+  assert.deepEqual(await schedulingFixture({ operation: "save", payload: heldCreation }), {
+    state: "deleted", id: heldCreation.creationId,
+  })
+  assert.equal(await page.getByPlaceholder("Ask anything…").inputValue(), draftForRecovery)
+  assert.equal(scheduleStore.jobs().jobs.length, existingJobs)
+  await page.getByRole("button", { name: "Create and enable", exact: true }).waitFor()
+  check("AC-SCHED-036: cancelling an uncertain creation fences its late write", true, "no task registered and original draft retained")
+
   await aside.getByRole("button", { name: "New Task", exact: true }).click()
   await poll("new task returns home", async () => new URL(page.url()).pathname === "/")
 
@@ -469,6 +675,7 @@ try {
   results.push(`✗ FAIL  harness error  [${(e as Error).message}]`)
   for (const error of browserErrors.slice(-5)) console.error("Browser runtime error:", error)
 } finally {
+  offlineModel?.server.stop(true)
   auxiliary.stop()
   viteReservation.stop()
   opencodeReservation.stop()
