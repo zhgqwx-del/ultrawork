@@ -102,6 +102,8 @@ test("AC-SCHED-032/033: Home previews the screenshot request and creates once de
     fireEvent.keyDown(composer, { key: "Enter", isComposing: true })
     fireEvent.compositionEnd(composer)
   })
+  // The composer defers clearing the IME guard to cover the final composing keydown.
+  await screen.findByRole("button", { name: "schedule.sendAsChat" })
   composer.focus()
   await userEvent.keyboard("{Enter}{Enter}")
   expect(composer).toHaveValue(screenshotRequest)
