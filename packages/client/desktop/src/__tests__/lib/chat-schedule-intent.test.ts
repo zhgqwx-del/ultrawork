@@ -1,8 +1,103 @@
 import { describe, expect, it } from "vitest"
-import { analyzeHomeSchedule, parseChatScheduleIntent, parseScheduleDraft } from "@/lib/chat-schedule-intent"
+import { analyzeChatSchedule, parseChatScheduleIntent, parseScheduleDraft } from "@/lib/chat-schedule-intent"
 
 const timeZone = "Asia/Shanghai"
 const now = Date.parse("2026-12-01T16:30:00Z")
+
+describe("AC-SCHED-032/034 shared chat scheduling intent", () => {
+  it("opens a preview for the complete screenshot request in Home and an existing session", () => {
+    const prompt = "使用现有技能，做个新闻速览/日报发送到我钉钉的TechNews早知道这个群"
+    const text = `每个工作日早上9点，${prompt}`
+    const schedule = { kind: "weekly", days: [1, 2, 3, 4, 5], time: "09:00", timeZone }
+
+    expect(analyzeChatSchedule(text, timeZone, now)).toEqual({ kind: "explicit", draft: { ok: true, prompt, schedule } })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toEqual({ prompt, schedule, openOnSend: true })
+  })
+
+  it.each([
+    "每个工作日早上9点，我会使用现有技能做新闻速览",
+    "每个工作日早上9点，使用现有技能，做个新闻速览可以吗？",
+    "「每个工作日早上9点，使用现有技能，做个新闻速览」",
+    "创建定时任务：每天9点发送日报。只是示例。",
+    "创建定时任务：每天9点发送日报。先别创建。",
+    "每个工作日早上9点，使用 launchd，运行备份脚本",
+    "每个工作日早上9点，运行备份脚本，用 launchd 调度",
+  ])("keeps %s in ordinary chat in both composers", (text) => {
+    expect(analyzeChatSchedule(text, timeZone, now)).toEqual({ kind: "chat" })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toBeNull()
+  })
+
+  it("offers a managed preview when the named scheduler is the subject of the task", () => {
+    const text = "每个工作日早上9点，使用现有技能，检查 launchd 日志并整理日报"
+
+    expect(analyzeChatSchedule(text, timeZone, now)).toMatchObject({ kind: "explicit", draft: { ok: true } })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toMatchObject({ openOnSend: true })
+  })
+})
+
+describe("AC-SCHED-037 distinguish scheduler directives, links and oversized plans", () => {
+  it.each([
+    "创建定时任务：每天9点使用 `launchd` 运行备份脚本",
+    "创建定时任务：每天9点使用「launchd」运行备份脚本",
+    "创建定时任务：每天9点使用「schtasks.exe」运行备份脚本",
+    "创建定时任务：每天9点使用 systemd timer 运行备份脚本",
+    "创建定时任务：每天9点使用 `systemd` timer 运行备份脚本",
+    "Create a scheduled task: every day at 9 AM, use `systemd-run` to run the backup",
+    "创建定时任务：每天9点 `schtasks /Create /SC DAILY`",
+    "创建定时任务：每天9点 launchctl bootstrap gui/501 backup.plist",
+    "创建定时任务：每天9点 crontab -e",
+    "创建定时任务：每天9点 systemd-run --on-calendar=daily backup",
+  ])("sends an explicit system scheduler choice to chat: %s", (text) => {
+    expect(analyzeChatSchedule(text, timeZone, now)).toEqual({ kind: "chat" })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toBeNull()
+  })
+
+  it.each([
+    "每天早上9点，使用现有技能，检查 `launchd` 日志并整理日报",
+    "创建定时任务：每天9点转述「请用 `launchd` 调度」的说明",
+    "创建定时任务：每天9点转述「请用 `launchd`」的说明",
+    "创建定时任务：每天9点整理 `schtasks /Create /SC DAILY` 命令的使用说明",
+    "创建定时任务：每天9点执行 crontab -l 并整理现有任务",
+  ])("previews a task that mentions the scheduler as content: %s", (text) => {
+    expect(analyzeChatSchedule(text, timeZone, now)).toMatchObject({ kind: "explicit", draft: { ok: true } })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toMatchObject({ openOnSend: true })
+  })
+
+  it.each([
+    "https://example.test/feed?channel=local&count=2",
+    "http://[::1]/feed?channel=local&count=2",
+    "https://example.test/feed(daily);local,new?channel=local",
+    "[订阅地址](https://example.test/feed?channel=local&count=2)",
+    "[订阅地址](https://example.test/feed(daily)?channel=local)",
+    "[订阅地址](https://example.test/feed?)",
+    "<https://example.test/feed?channel=local&count=2>",
+  ])("preserves %s in a preview without reading its query as a question", (link) => {
+    const prompt = `使用现有技能，检查 ${link} 并整理日报`
+    const text = `每天早上9点，${prompt}`
+    const schedule = { kind: "daily", time: "09:00", timeZone }
+
+    expect(analyzeChatSchedule(text, timeZone, now)).toEqual({ kind: "explicit", draft: { ok: true, prompt, schedule } })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toEqual({ prompt, schedule, openOnSend: true })
+  })
+
+  it.each([
+    "每天早上9点，使用现有技能，检查 https://example.test/feed?channel=local，可以吗？",
+    "Create a scheduled task: every day at 9 AM, check [this feed](https://example.test/feed?channel=local)?",
+    "Create a scheduled task: every day at 9 AM, check https://example.test/feed?",
+  ])("retains a real question outside the URL: %s", (text) => {
+    expect(analyzeChatSchedule(text, timeZone, now)).toEqual({ kind: "chat" })
+    expect(parseChatScheduleIntent(text, timeZone, now)).toBeNull()
+  })
+
+  it("blocks an oversized clear recurring assignment with the length error", () => {
+    const text = `每个工作日早上9点，使用现有技能制作日报并发送到测试群，${"数据".repeat(16_000)}`
+
+    expect(analyzeChatSchedule(text, timeZone, now)).toEqual({
+      kind: "explicit", draft: { ok: false, reason: "tooLong" },
+    })
+    expect(analyzeChatSchedule(`「${text}」`, timeZone, now)).toEqual({ kind: "chat" })
+  })
+})
 
 describe("AC-SCHED-029 Home scheduling intent", () => {
   it.each([
@@ -24,11 +119,11 @@ describe("AC-SCHED-029 Home scheduling intent", () => {
     ["“创建定时任务：每天9点发送日报”", "chat"],
     ["别创建定时任务：每天9点发送日报", "chat"],
   ])("classifies %s as %s", (input, kind) => {
-    expect(analyzeHomeSchedule(input, timeZone, now)).toMatchObject({ kind })
+    expect(analyzeChatSchedule(input, timeZone, now)).toMatchObject({ kind })
   })
 
   it("retains the scheduling intent when the time cannot be resolved", () => {
-    expect(analyzeHomeSchedule("创建定时任务：每天发送日报", timeZone, now)).toMatchObject({
+    expect(analyzeChatSchedule("创建定时任务：每天发送日报", timeZone, now)).toMatchObject({
       kind: "explicit", draft: { ok: false, reason: "time" },
     })
   })
@@ -45,7 +140,7 @@ describe("AC-SCHED-029 Home scheduling intent", () => {
     ["每天9点提醒我喝水（北京时间）", "timeZone"],
     ["Every day at 9 AM UTC, remind me to drink water", "timeZone"],
   ])("AC-SCHED-029: keeps the clear but incomplete reminder in scheduling for %s", (input, reason) => {
-    expect(analyzeHomeSchedule(input, timeZone, now)).toEqual({ kind: "explicit", draft: { ok: false, reason } })
+    expect(analyzeChatSchedule(input, timeZone, now)).toEqual({ kind: "explicit", draft: { ok: false, reason } })
   })
 })
 

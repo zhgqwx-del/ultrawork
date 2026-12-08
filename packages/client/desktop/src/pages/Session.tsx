@@ -229,7 +229,8 @@ export function SessionPage() {
     model: supportsModel && !isACPAgentId(receivingAgentId) ? currentModel || undefined : undefined,
     sourceKey: draftKey,
     available: Boolean(id && scheduleWorkspace) && !waitingForSessionType && !isAgentActive && !preparing &&
-      !pendingQuestion && !pendingPermission && !attach.blocker && !attach.checking && attach.items.length === 0,
+      !pendingQuestion && !pendingPermission && !attach.blocker && !attach.checking,
+    hasFiles: attach.items.length > 0,
   })
 
   // Artifacts (ADR-048 D5): derived at session level, not inside the sidebar
@@ -302,7 +303,7 @@ export function SessionPage() {
     toggleRight()
   }, [rightOpen, toggleRight])
 
-  const handleSend = async () => {
+  const handleSend = async (asChat = false) => {
     // A cold ACP registry read may still be restoring this persisted Team.
     // Guard shortcuts as well as the button before choosing system/tools.
     if (waitingForSessionType) return
@@ -312,7 +313,7 @@ export function SessionPage() {
     // pasting an image then hitting Enter immediately would otherwise sail straight past a
     // check that simply had not finished computing yet.
     if (attach.blocker || attach.checking || preparing) return
-    if (chatSchedule.openOnSend()) return
+    if (!asChat && chatSchedule.openOnSend()) return
 
     // Pre-dispatch consent gate (ADR-057): if the only usable models are free Zen models and the
     // user hasn't opted in, offer the trial instead of dispatching (the server would otherwise
@@ -320,7 +321,7 @@ export function SessionPage() {
     // post-consent auto-retry re-enters cleanly without double-copying attachments. Gated on
     // `supportsModel` (false for ACP sessions, which ignore the opencode model) so ACP team/single
     // sessions don't get a meaningless free-Zen-model card.
-    if (supportsModel && await maybeOfferFreeTrial(() => { void handleSend() })) return
+    if (supportsModel && await maybeOfferFreeTrial(() => { void handleSend(asChat) })) return
 
     // Documents are copied into the workspace here (not at attach time) and their paths
     // appended to the prompt, since OpenCode can't inline them (discussions/039 §3.2).
@@ -504,8 +505,9 @@ export function SessionPage() {
             <ChatInput
               value={input}
               onChange={setInput}
-              onSend={handleSend}
+              onSend={() => handleSend()}
               scheduleAction={chatSchedule.openSuggestion}
+              onSendAsChat={chatSchedule.request ? () => handleSend(true) : undefined}
               attachments={attachmentSlot}
               onStop={stopGeneration}
               placeholder={t(waitingForSessionType ? "session.restoringType" : "placeholder.reply")}
@@ -551,6 +553,7 @@ export function SessionPage() {
                 </div>
               }
             />
+            {chatSchedule.issue && <p role="status" className="mt-2 text-xs text-muted-foreground">{t(chatSchedule.issue)}</p>}
             {/* AI-generated-content notice. Session only — Home's composer starts a
                 task and has no AI output above it to qualify. Deliberately inside
                 the same conditional as the input: while a dock is up the input is

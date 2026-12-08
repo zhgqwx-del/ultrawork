@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { Link, useNavigate } from "react-router-dom"
+import { useNavigate } from "react-router-dom"
 import { Button } from "@/components/ui/button"
-import type { HomeScheduleIntent } from "@/lib/chat-schedule-intent"
+import { scheduleDraftIssueKey, type ChatScheduleRoute } from "@/lib/chat-schedule-intent"
 import { isNativeDesktop } from "@/lib/desktop-runtime"
 import { HOME_DRAFT_KEY } from "@/lib/draft-context"
 import { useI18n } from "@/lib/i18n-context"
@@ -10,10 +10,11 @@ import { canScheduleExecutor } from "@/lib/schedule-validation"
 import { SCHEDULED_TASKS_PATH, scheduleTitle, schedulingClient, type Schedule, type ScheduleStatus, type TaskDefinition } from "@/lib/scheduling-client"
 import type { ChatScheduleHandoff } from "@/lib/use-chat-schedule"
 import type { useScheduleCreation } from "@/lib/use-schedule-creation"
+import { ScheduleCreationStatus } from "./schedule-creation-status"
 import { scheduledTime } from "./schedule-editor"
 import { scheduleRecurrence } from "./schedule-recurrence"
 
-type ExplicitSchedule = Extract<HomeScheduleIntent, { kind: "explicit" }>
+type ExplicitSchedule = Extract<ChatScheduleRoute, { kind: "explicit" }>
 type ScheduleAgent = Parameters<typeof canScheduleExecutor>[1]["agents"][number] & { name: string }
 
 interface HomeScheduleProps extends Pick<TaskDefinition, "agentId" | "mode" | "model"> {
@@ -95,11 +96,10 @@ export function HomeSchedule({ request, sourceText, workspace, agentId, agents, 
     : !native ? "schedule.desktopOnly"
     : hasFiles ? "schedule.home.attachments"
     : !validWorkspace ? "schedule.reason.workspace_unavailable"
-    : draft && !draft.ok ? draft.reason === "tooLong" ? "schedule.home.tooLong"
-      : draft.reason === "pattern" ? "schedule.quickFill.invalid" : `schedule.quickFill.${draft.reason}`
+    : draft && !draft.ok ? scheduleDraftIssueKey(draft.reason)
     : !status || status.state === "starting" ? "schedule.loading"
     : status.state === "unavailable" ? "schedule.reason.scheduler_unavailable"
-    : !status.supportsCreationId ? "schedule.home.unsupported"
+    : !status.supportsCreationRecovery ? "schedule.creationUnsupported"
     : definition && !canScheduleExecutor(definition, { agents, modes: status.supportedModes ?? ["opencode"], managed })
       ? "schedule.home.executor" : undefined
 
@@ -122,12 +122,9 @@ export function HomeSchedule({ request, sourceText, workspace, agentId, agents, 
       return
     }
     submittedDue.current = preview.nextDue
-    void creation.submit(definition, sourceText)
+    void creation.submit(definition, { key: HOME_DRAFT_KEY, text: sourceText })
   }
 
-  const reason = state.kind === "failed" && state.reason ? `schedule.reason.${state.reason}` : undefined
-  const failureText = reason && t(reason) !== reason ? t(reason) : t("schedule.actionFailed")
-  const receipt = state.kind === "saved" ? state.receipt : undefined
   const getAgentName = (id: string) => agents.find((agent) => agent.id === id)?.name ?? id
 
   return <>
@@ -154,29 +151,6 @@ export function HomeSchedule({ request, sourceText, workspace, agentId, agents, 
       </div>}
       {!issue && definition && <p className="text-xs text-muted-foreground">{t("schedule.executionNotice")}</p>}
     </section>}
-    {state.kind !== "idle" && <section aria-label={t("schedule.home.status")} className="grid gap-2 rounded-xl border border-border bg-background p-3 text-sm">
-      <div role="status" className="grid gap-1">
-        {receipt && <>
-          <p className="font-medium">{t(!receipt.enabled ? "schedule.home.inactive" : receipt.autoPaused ? "schedule.home.paused" : "schedule.home.created")}</p>
-          <p className="break-words">{receipt.title}</p>
-          {receipt.enabled && !receipt.autoPaused && receipt.nextDue !== null && <p>{t("schedule.nextRun")} · {scheduledTime(receipt.nextDue, language, receipt.timeZone)}</p>}
-          {receipt.enabled && !receipt.autoPaused && receipt.nextDue !== null && submittedDue.current !== undefined &&
-            submittedDue.current !== receipt.nextDue && <p className="text-xs text-muted-foreground">{t("schedule.home.nextRunChanged")}</p>}
-        </>}
-        {state.kind === "submitting" && <p>{t("schedule.home.submitting")}</p>}
-        {state.kind === "checking" && <p>{t("schedule.home.checking")}</p>}
-        {state.kind === "unknown" && <p>{t("schedule.home.unknown")}</p>}
-        {state.kind === "deleted" && <p>{t("schedule.home.deleted")}</p>}
-        {state.kind === "missing" && <p>{t("schedule.home.missing")}</p>}
-        {state.kind === "failed" && <p>{failureText}</p>}
-      </div>
-      {state.kind !== "submitting" && state.kind !== "checking" && <div className="flex flex-wrap items-center gap-2">
-        {receipt && <Button asChild size="sm" variant="outline">
-          <Link to={`${SCHEDULED_TASKS_PATH}?taskId=${encodeURIComponent(receipt.id)}`} state={{ confirmedScheduleId: receipt.id }}>{t("schedule.home.view")}</Link>
-        </Button>}
-        {state.kind === "unknown" && <Button type="button" size="sm" variant="outline" onClick={() => void creation.retry()}>{t("schedule.home.retry")}</Button>}
-        {state.kind !== "unknown" && <Button type="button" size="sm" variant="ghost" onClick={creation.dismiss}>{t("schedule.home.dismiss")}</Button>}
-      </div>}
-    </section>}
+    <ScheduleCreationStatus creation={creation} submittedDue={submittedDue.current} />
   </>
 }

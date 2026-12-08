@@ -51,6 +51,12 @@
 
 创建体验改进以已核对的本地标签 `v0.3.16` 为行为基线，解引用为 `560a55983f2e0c5edf882e196d396693df03c8b7`，与本轮文档工作区的 `main` 同提交。实施、提交或开 PR 时按现有工作流确认并刷新目标分支的实际提交。 [Git 约定](../../docs/stdd/git-workflow.md)
 
+### 聊天分流和确认修复
+
+用户根据 MyWork `v0.3.17` 截图确认按推荐方案修复，并要求先补规格和验收，再按 STDD 实施。截图原句可在编辑器解析，聊天动作首词规则却将它作为普通消息发送。此次收敛两入口的预览、显式确认及固定 ID 创建，保留普通聊天和存量 `launchd` 任务。 [现行规格增量](../../specs/scheduled-task-creation/spec.md#req-sched-018) · [实施方案](tasks.md#聊天分流和确认修复) · [验收计划](test-plan.md#聊天分流和确认修复)
+
+本轮在现有 `codex/scheduled-task-creation` 工作区的 `c44346d22ee9fdf8a3316e80353ec41811b490a9` 开发。对照本地发行标签 `v0.3.17` 和已缓存合入目标 `origin/main`，均为 `81eb358f2dc8c172d00982f7f11eebf91390741b`，与开发基线提交的文件树一致。本轮采用本地基线，远端引用未刷新。准备 PR 时按仓库约定刷新目标并复验，现有 OpenCode 子模块工作区改动保留。
+
 ### PR #39 创建体验交付基线
 
 收尾在 `codex/scheduled-task-creation` 的 `6e6d1f7e5c1ecbe2ccf45b0e4258cb9949158919` 上开始。刷新后的 `origin/main` 为 `560a55983f2e0c5edf882e196d396693df03c8b7`，已包含于候选历史。发布门禁和受测提交见[验收记录](verification.md#v0317-收尾与发布门禁)。

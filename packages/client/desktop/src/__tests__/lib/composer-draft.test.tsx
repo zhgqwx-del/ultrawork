@@ -41,10 +41,10 @@ vi.mock("@/lib/team-sessions-context", () => ({ useTeamSessions: () => ({ addEnt
 vi.mock("@/lib/workspace-context", () => ({ useWorkspace: () => ({ workspacePath: "/ws" }) }))
 vi.mock("@/lib/config-context", () => ({ useConfig: () => ({ config: { apiBaseUrl: "auto" } }) }))
 vi.mock("@/lib/use-chat-schedule", () => ({
-  useChatSchedule: (source: { available: boolean }) => {
+  useChatSchedule: (source: { available: boolean; hasFiles: boolean }) => {
     observeScheduleSource(source)
     return {
-      openSuggestion: source.available ? openScheduleSuggestion : undefined,
+      openSuggestion: source.available && !source.hasFiles ? openScheduleSuggestion : undefined,
     }
   },
 }))
@@ -349,7 +349,7 @@ describe("Home offers a scheduled task from the current composer", () => {
 
     expect(observeScheduleSource).toHaveBeenLastCalledWith({
       text, workspace: "/ws", agentId: OPENCODE_DEFAULT_AGENT_ID, mode: { kind: "team", memberIds: ["acp:helper"] },
-      model: "openai/gpt-5", sourceKey: HOME_DRAFT_KEY, available: true,
+      model: "openai/gpt-5", sourceKey: HOME_DRAFT_KEY, available: true, hasFiles: false,
     })
     fireEvent.click(screen.getByRole("button", { name: "schedule" }))
     expect(openScheduleSuggestion).toHaveBeenCalledOnce()
@@ -366,7 +366,7 @@ describe("Home offers a scheduled task from the current composer", () => {
     materializeResult = { attachments: [wire], noteText: "" }
     renderApp((patch) => patch(HOME_DRAFT_KEY, { text, attachments: [fakeAttachment("file")] }))
 
-    expect(observeScheduleSource).toHaveBeenLastCalledWith(expect.objectContaining({ text, available: false }))
+    expect(observeScheduleSource).toHaveBeenLastCalledWith(expect.objectContaining({ text, hasFiles: true }))
     expect(screen.queryByRole("button", { name: "schedule" })).not.toBeInTheDocument()
     fireEvent.click(screen.getByText("send"))
     await waitFor(() => expect(promptSpy).toHaveBeenCalledWith("new-session", text, expect.objectContaining({

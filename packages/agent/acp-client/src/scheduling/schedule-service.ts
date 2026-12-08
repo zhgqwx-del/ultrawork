@@ -11,6 +11,7 @@ import {
   resolveOpenCodeProfile,
   resolveOpenCodeProfileForRun,
   resolveOpenCodeProfileForTask,
+  sameOpenCodeIdentity,
 } from "./opencode-profile"
 import { observeOpenCodeRun, type EngineTiming, type RunObservation } from "./observe-opencode-run"
 import { managedEngineExited, managedEngineGeneration } from "./managed-engine"
@@ -20,7 +21,7 @@ import { ScheduleStore, ScheduleStoreError, validateScheduleNextTime, type JobVe
 import { startDueRun, TaskBackendUnboundError, type PreparedTurn } from "./start-due-run"
 
 type ScheduleMode = "opencode" | "external" | "team"
-type SchedulerStatus = { state: "ready" | "unavailable"; reason?: string; supportedModes?: ScheduleMode[]; supportsCreationId?: true }
+type SchedulerStatus = { state: "ready" | "unavailable"; reason?: string; supportedModes?: ScheduleMode[]; supportsCreationId?: true; supportsCreationRecovery?: true }
 type SubmittedDefinition = Omit<TaskDefinition, "backendIdentity"> & { backendIdentity?: unknown }
 type ChatBackends = ReturnType<typeof createScheduledChatBackends>
 
@@ -105,7 +106,9 @@ export class ScheduleService {
     const reason = this.closing ? "scheduler_unavailable"
       : this.storageIssue ? "storage_unavailable"
       : this.dependencies.availabilityIssue()
-    const status: SchedulerStatus = reason ? { state: "unavailable", reason } : { state: "ready", supportsCreationId: true }
+    const status: SchedulerStatus = reason ? { state: "unavailable", reason } : {
+      state: "ready", supportsCreationId: true, supportsCreationRecovery: true,
+    }
     if (this.dependencies.supportedModes) status.supportedModes = this.dependencies.supportedModes
     return status
   }
@@ -120,13 +123,19 @@ export class ScheduleService {
     return this.store.save(this.bindDefinition(input), enabled, this.now(), previous)
   }
 
-  async create(id: string, input: SubmittedDefinition): Promise<ScheduleCreationReceipt> {
+  async create(id: string, input: SubmittedDefinition, expectedBackend?: OpenCodeBackendIdentity): Promise<ScheduleCreationReceipt> {
     const existing = this.store.creationReceipt(id)
     if (existing.state !== "missing") return existing
     try {
-      if (input.deliveryTargetId) await this.verifyDeliveryTarget(input.deliveryTargetId)
       const routing = this.dependencies.routing
       const profile = routing?.current()
+      if (expectedBackend && (!profile || !sameOpenCodeIdentity(expectedBackend, profile.identity))) {
+        throw new OpenCodePreparationError("profile_changed", "The configured OpenCode profile has changed")
+      }
+      if (input.deliveryTargetId) {
+        await this.verifyDeliveryTarget(input.deliveryTargetId)
+        if (profile && routing) validatePreparedProfile(profile, () => routing.current())
+      }
       const definition = this.bindDefinition(input, profile?.identity)
       this.validateCreationRoster(definition)
       if (profile && routing && definition.agentId === OPENCODE_DEFAULT_AGENT_ID) {

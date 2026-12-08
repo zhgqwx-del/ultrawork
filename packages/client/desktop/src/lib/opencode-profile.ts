@@ -38,7 +38,7 @@ function recoveryRequired(reason: OpenCodeRecovery["reason"], legacy?: OpenCodeC
   })
 }
 
-function customUrl(baseUrl: string): string {
+export function normalizeCustomOpenCodeUrl(baseUrl: string): string {
   const candidate = baseUrl.trim()
   try {
     const url = new URL(candidate)
@@ -55,7 +55,7 @@ function customUrl(baseUrl: string): string {
 function toProfile(connection: OpenCodeConnection): OpenCodeProfile {
   if (connection.apiBaseUrl === AUTO_API_BASE_URL) return { kind: "managed" }
   return {
-    kind: "custom", baseUrl: customUrl(connection.apiBaseUrl),
+    kind: "custom", baseUrl: normalizeCustomOpenCodeUrl(connection.apiBaseUrl),
     username: connection.apiUsername ?? "", password: connection.apiPassword,
   }
 }
@@ -72,7 +72,7 @@ function toConnection(value: unknown): OpenCodeConnection {
       if (value.password && value.password === currentSidecarCredentials()?.password) {
         throw new Error("Enter the credentials for the custom OpenCode service")
       }
-      return { apiBaseUrl: customUrl(value.baseUrl), apiUsername: value.username, apiPassword: value.password }
+      return { apiBaseUrl: normalizeCustomOpenCodeUrl(value.baseUrl), apiUsername: value.username, apiPassword: value.password }
     }
   }
   throw new Error("Invalid OpenCode connection profile from the desktop host")

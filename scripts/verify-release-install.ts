@@ -258,7 +258,7 @@ async function probeInstalledHost(executable: string, variant: string) {
       const status = await get(registry.acp, "/scheduling/status")
       assert(status.ok, `Scheduling status returned HTTP ${status.status}`)
       assert.deepEqual(await status.json(), {
-        state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true,
+        state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true, supportsCreationRecovery: true,
       })
       const forbidden = await get(registry.acp, "/scheduling/jobs")
       await forbidden.body?.cancel()

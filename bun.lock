@@ -60,7 +60,7 @@
     },
     "packages/client/desktop": {
       "name": "@agent/client-desktop",
-      "version": "0.3.17",
+      "version": "0.3.18",
       "dependencies": {
         "@agent/api-client": "workspace:*",
         "@agent/brand": "workspace:*",

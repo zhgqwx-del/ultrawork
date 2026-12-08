@@ -23,11 +23,22 @@ const holidayExclusionTail = /(?:(?:节假日|節假日|假日)\s*除外|\b(?:ex
 const trialClause = /^(?:(?:现在|現在|马上|馬上|立即)\s*(?:先\s*)?|先\s*)(?:试跑|試跑|试运行|試運行)|^(?:run|do)\s+(?:a\s+)?(?:trial|test)\s+run\s+(?:now|first)\b/i
 const exampleClause = /^(?:(?:只是?|仅(?:仅|是)?|僅(?:僅|是)?)\s*(?:做|作|当作|當作)?\s*(?:一?[个個])?\s*(?:示例|示范|示範|例子|演示)|(?:this is |it is )?(?:(?:only|just)\s+)?(?:an?\s+)?(?:example|demonstration)\s*(?:only)?$)/i
 const noCreationClause = /^(?:先\s*)?(?:不要|别|別|不必|不用|do not\b|don't\b|never\b)\s*(?:真的|实际|實際|really\b|actually\b)?\s*(?:创建|創建|建立|新建|新增|添加|保存|启用|啟用|设[置定]|設[置定]|create\b|schedule\b|save\b|enable\b)/i
+const systemSchedulerName = /(?:(?:launchd|launchctl|crontab|cron|schtasks(?:\.exe)?|systemd-run|systemd\s+timers?|(?:windows\s+)?task scheduler)\b|任务计划程序|工作排程器)/
+const systemScheduler = new RegExp(/(?:用|通过|透過|交[给給]|\b(?:use|using|with|via)\s+)\s*/.source + systemSchedulerName.source, "i")
+const formattedSchedulerName = new RegExp("([\"'“‘「『]|\\x60{1,3})\\s*(" + systemSchedulerName.source +
+  "|systemd\\b)\\s*([\"'”’」』]|\\x60{1,3})", "gi")
+const systemSchedulerCommand = /\b(?:launchctl|schtasks|crontab|systemd-run|systemctl)\b/i
+const configureSystemScheduler = /^(?:launchctl\s+(?:bootstrap|load)\b|schtasks(?:\.exe)?\s+\/(?:create|change)\b|crontab\s+-e\b|systemd-run\b[^\r\n]*?\s--on-(?:calendar|active|boot|startup|unit-active|unit-inactive)\b|systemctl(?:\s+--user)?\s+enable\s+(?:--now\s+)?\S+\.timer\b)/i
+const closingQuote: Partial<Record<string, string>> = { "“": "”", "‘": "’", "「": "」", "『": "』" }
+const webLinkCharacter = /[^\s<>(){}"'\x60，、。；！？：「」『』“”‘’]/
+const webLink = new RegExp(`https?:\\/\\/(?:${webLinkCharacter.source}|\\(${webLinkCharacter.source}*\\))+`, "gi")
+const skillLeadIn = /^(?:使用|用)\s*(?:现有|現有|已有|已安装|已安裝)(?:的)?技能\s*[,，、]?\s*/
+const maxScheduleLength = 32_000
 
 export interface ChatScheduleIntent {
   prompt: string
   schedule: Schedule
-  /** Send can open a draft for explicit scheduling requests and direct reminders. */
+  /** Send opens a draft for explicitly delegated schedules. */
   openOnSend: boolean
 }
 
@@ -35,8 +46,46 @@ function withoutLeadIn(text: string): string {
   return text.replace(politePrefix, "").replace(helperPrefix, "")
 }
 
-function isOrdinaryChat(sentence: string, unquoted: string): boolean {
-  return !sentence || quoteStart.test(sentence) || negation.test(sentence) || question.test(unquoted) || discussion.test(unquoted)
+function startsWithSystemSchedulerCommand(sentence: string): boolean {
+  if (!systemSchedulerCommand.test(sentence)) return false
+  const body = sentence.replace(chineseTaskPrefix, "").replace(englishTaskPrefix, "").trimStart()
+  const action = withoutLeadIn(instructionAfterSchedulePrefix(body) ?? body)
+  // A standalone command can be pasted as inline code. A command mentioned
+  // later in an instruction about documentation or logs stays task content.
+  return configureSystemScheduler.test(action.replace(/^["'“‘「『\x60]+\s*/, ""))
+}
+
+function withoutWebLinks(sentence: string): string {
+  return sentence.replace(webLink, (url, index: number) => {
+    // A bare URL's final question mark can belong to the sentence.
+    const linkDestination = sentence.slice(index - 2, index) === "](" || sentence[index - 1] === "<"
+    return !linkDestination && url.endsWith("?") ? " ?" : " "
+  })
+}
+
+function isOrdinaryChat(sentence: string): boolean {
+  if (!sentence || quoteStart.test(sentence) || negation.test(sentence)) return true
+  const withoutLinks = withoutWebLinks(sentence)
+  const unquoted = withoutQuotedText(withoutLinks)
+  if (question.test(unquoted) || discussion.test(unquoted)) return true
+  // Keep formatted scheduler names as arguments to an explicit request. Quotes
+  // around entire examples still keep their contents out of the intent check.
+  const schedulerText = withoutLinks.replace(formattedSchedulerName, (span, opening: string, name: string, closing: string) =>
+    (closingQuote[opening] ?? opening) === closing ? " " + name + " " : span)
+  if (systemScheduler.test(schedulerText === withoutLinks ? unquoted : withoutQuotedText(schedulerText)) ||
+      startsWithSystemSchedulerCommand(withoutLinks)) return true
+  return unquoted.split(/[,，;；。!?！？\n]|\.(?=\s|$)/).some((clause) => {
+    const part = withoutLeadIn(clause.trim())
+    return exampleClause.test(part) || noCreationClause.test(part)
+  })
+}
+
+function delegatesWithExistingSkill(instruction: string): boolean {
+  const action = withoutLeadIn(instruction)
+  const skill = skillLeadIn.exec(action)
+  if (!skill) return false
+  const remaining = action.slice(skill[0].length)
+  return chineseAction.test(remaining) || /^(?:做(?:一[个個份]|[个個份])|制作|製作)\s*\S/.test(remaining)
 }
 
 function trailingReminderTiming(body: string, english: boolean) {
@@ -65,7 +114,7 @@ function isTimeZoneClause(clause: string): boolean {
 
 function hasAnotherClock(prompt: string, timeZone: string, now: number | undefined, includeBareClock = false): boolean {
   // A second clock can omit the repeated day.
-  return withoutQuotedText(prompt).split(/[,，、;；。]|\s+(?:and|then)\s+|然后|然後/i).slice(1).some((clause) => {
+  return withoutQuotedText(withoutWebLinks(prompt)).split(/[,，、;；。]|\s+(?:and|then)\s+|然后|然後/i).slice(1).some((clause) => {
     const part = clause.trimStart()
     if (!anotherTimeAtStart.test(part)) return false
     const second = readScheduleSentence(`Daily ${part}`, timeZone, now)
@@ -74,34 +123,38 @@ function hasAnotherClock(prompt: string, timeZone: string, now: number | undefin
 }
 
 type ScheduleDraftResult = ScheduleSentenceResult | { ok: false; reason: "holiday" | "trial" }
+type ScheduleDraftIssue = Extract<ScheduleDraftResult, { ok: false }>["reason"] | "tooLong"
 
-export type HomeScheduleIntent = { kind: "chat" } | { kind: "suggestion" } | {
+export type ChatScheduleRoute = { kind: "chat" } | { kind: "suggestion" } | {
   kind: "explicit"
   draft: ScheduleDraftResult | { ok: false; reason: "tooLong" }
 }
 
+export function scheduleDraftIssueKey(reason: ScheduleDraftIssue) {
+  if (reason === "tooLong") return "schedule.home.tooLong"
+  if (reason === "pattern") return "schedule.quickFill.invalid"
+  return `schedule.quickFill.${reason}` as const
+}
+
 /** Keep explicit but incomplete requests in the scheduling flow without diverting regular chat. */
-export function analyzeHomeSchedule(text: string, timeZone: string, now?: number): HomeScheduleIntent {
+export function analyzeChatSchedule(text: string, timeZone: string, now?: number): ChatScheduleRoute {
   const sentence = withoutLeadIn(text.trim())
-  const unquoted = withoutQuotedText(sentence)
-  if (isOrdinaryChat(sentence, unquoted)) return { kind: "chat" }
+  if (isOrdinaryChat(sentence)) return { kind: "chat" }
 
-  const isExample = unquoted.split(/[,，;；。!?！？\n]|\.(?=\s|$)/).some((clause) => {
-    const part = withoutLeadIn(clause.trim())
-    return exampleClause.test(part) || noCreationClause.test(part)
-  })
-  if (isExample) return { kind: "chat" }
-
-  if (chineseTaskPrefix.test(sentence) || englishTaskPrefix.test(sentence)) {
-    return { kind: "explicit", draft: text.length <= 32_000 ? parseScheduleDraft(text, timeZone, now) : { ok: false, reason: "tooLong" } }
+  const tooLong = text.length > maxScheduleLength
+  const explicitCommand = chineseTaskPrefix.test(sentence) || englishTaskPrefix.test(sentence)
+  const intent = explicitCommand ? null : readChatScheduleIntent(sentence.slice(0, maxScheduleLength), timeZone, now)
+  if (explicitCommand || intent?.openOnSend) {
+    return { kind: "explicit", draft: tooLong ? { ok: false, reason: "tooLong" } : parseScheduleDraft(text, timeZone, now) }
   }
-  const intent = text.length <= 32_000 && parseChatScheduleIntent(text, timeZone, now)
-  if (intent && intent.openOnSend) return { kind: "explicit", draft: parseScheduleDraft(text, timeZone, now) }
-  if (!intent && text.length <= 32_000 && isScheduledReminder(sentence)) {
-    const draft = parseScheduleDraft(text, timeZone, now)
-    if (!draft.ok) return { kind: "explicit", draft }
+  if (!intent && !tooLong) {
+    const instruction = instructionAfterSchedulePrefix(sentence)
+    if (isScheduledReminder(sentence) || (instruction !== undefined && delegatesWithExistingSkill(instruction))) {
+      const draft = parseScheduleDraft(text, timeZone, now)
+      if (!draft.ok) return { kind: "explicit", draft }
+    }
   }
-  return { kind: intent ? "suggestion" : "chat" }
+  return { kind: !tooLong && intent ? "suggestion" : "chat" }
 }
 
 /** The editor accepts time-first directives without the action whitelist used to route chat. */
@@ -124,7 +177,7 @@ export function parseScheduleDraft(text: string, timeZone: string, now?: number)
   }
   if (!draft.ok) return draft
 
-  const clauses = withoutQuotedText(draft.prompt).split(/[,，、;；。!?！？()（）\n]|\.(?=\s|$)/).map((clause) => clause.trim())
+  const clauses = withoutQuotedText(withoutWebLinks(draft.prompt)).split(/[,，、;；。!?！？()（）\n]|\.(?=\s|$)/).map((clause) => clause.trim())
   if (clauses.some(isTimeZoneClause)) return { ok: false, reason: "timeZone" }
   if (clauses.some((clause) => holidayClause.test(clause) || holidayExclusionTail.test(clause))) return { ok: false, reason: "holiday" }
   if (clauses.some((clause) => trialClause.test(clause))) return { ok: false, reason: "trial" }
@@ -135,8 +188,10 @@ export function parseScheduleDraft(text: string, timeZone: string, now?: number)
 /** Route only clear scheduling intent; every result still requires an explicit save or enable. */
 export function parseChatScheduleIntent(text: string, timeZone: string, now?: number): ChatScheduleIntent | null {
   const sentence = withoutLeadIn(text.trim())
-  if (isOrdinaryChat(sentence, withoutQuotedText(sentence))) return null
+  return isOrdinaryChat(sentence) ? null : readChatScheduleIntent(sentence, timeZone, now)
+}
 
+function readChatScheduleIntent(sentence: string, timeZone: string, now?: number): ChatScheduleIntent | null {
   const parse = (value: string) => scheduleStart.test(value) ? parseScheduleSentence(value, timeZone, now) : null
   const isUsable = (prompt: string) => {
     const action = withoutLeadIn(prompt)
@@ -155,6 +210,8 @@ export function parseChatScheduleIntent(text: string, timeZone: string, now?: nu
   const draft = parse(sentence)
   if (draft) {
     const action = withoutLeadIn(draft.prompt)
+    const delegated = draft.schedule.kind !== "once" && delegatesWithExistingSkill(action)
+    if (delegated && isUsable(draft.prompt)) return { ...draft, openOnSend: true }
     return isUsable(draft.prompt) && (chineseAction.test(action) || englishAction.test(action))
       ? { ...draft, openOnSend: reminderPrefix.test(action) }
       : null

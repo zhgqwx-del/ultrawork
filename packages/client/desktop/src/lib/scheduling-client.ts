@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core"
 import { OPENCODE_DEFAULT_AGENT_ID } from "@agent/connector"
 import { APP_BRAND } from "@/lib/brand"
 import { isAutoApiBaseUrl, type AppConfig } from "@/lib/config"
+import { normalizeCustomOpenCodeUrl } from "@/lib/opencode-profile"
 
 export const SCHEDULED_TASKS_PATH = "/scheduling"
 
@@ -12,7 +13,14 @@ export type Schedule = { time: string; timeZone: string } & (
 )
 
 export type ScheduledMode = "opencode" | "external" | "team"
-export type ScheduleStatus = { state: "starting" | "ready" | "unavailable"; reason?: string; supportedModes?: ScheduledMode[]; supportsCreationId?: boolean }
+export type ScheduleStatus = {
+  state: "starting" | "ready" | "unavailable"
+  reason?: string
+  supportedModes?: ScheduledMode[]
+  supportsCreationId?: boolean
+  supportsCreationRecovery?: boolean
+}
+export type ScheduleConnection = Pick<AppConfig, "apiBaseUrl" | "apiUsername">
 export type BackendIdentity = { kind: "managed"; brandId: string } |
   { kind: "custom"; brandId: string; baseUrl: string; username: string }
 
@@ -119,8 +127,9 @@ export const schedulingClient = {
   preview: (schedule: Schedule) => request<{ nextDue: number | null }>("preview", { schedule }),
   save: (definition: TaskDefinition, enabled: boolean, previous?: JobVersion) =>
     request<JobVersion>("save", { definition, enabled, ...(previous && { previous }) }),
-  create: (definition: TaskDefinition, creationId: string) =>
-    creationReceipt("save", creationId, { definition, enabled: true, creationId }),
+  create: (definition: TaskDefinition, creationId: string, expectedBackend: BackendIdentity) =>
+    creationReceipt("save", creationId, { definition, enabled: true, creationId, expectedBackend }),
+  abandonCreation: (id: string) => creationReceipt("save", id, { abandonCreationId: id }),
   enable: (job: JobVersion, enabled: boolean) => request<JobVersion>("enable", { id: job.id, version: job.version, enabled }),
   run: (jobId: string, requestKey: string, deliver = false) =>
     request<{ run: ScheduledRun }>("run", { jobId, requestKey, ...(deliver && { deliver }) }),
@@ -132,18 +141,30 @@ export const schedulingClient = {
   retryDelivery: (runId: string) => request("retryDelivery", { runId }),
 }
 
-/** A history link must resolve on its original backend and workspace. */
+export function currentScheduleBackend(config: ScheduleConnection): BackendIdentity | null {
+  if (isAutoApiBaseUrl(config.apiBaseUrl)) return { kind: "managed", brandId: APP_BRAND.brandId }
+  try {
+    return {
+      kind: "custom", brandId: APP_BRAND.brandId,
+      baseUrl: normalizeCustomOpenCodeUrl(config.apiBaseUrl), username: config.apiUsername || "opencode",
+    }
+  } catch {
+    return null
+  }
+}
+
+/** A task or history link must resolve on its original backend. */
 export function isCurrentScheduleBackend(
   identity: BackendIdentity | string | null | undefined,
-  config: Pick<AppConfig, "apiBaseUrl" | "apiUsername">,
+  config: ScheduleConnection,
 ): boolean {
   if (!identity) return false
   try {
     const target = typeof identity === "string" ? JSON.parse(identity) as BackendIdentity : identity
-    if (target.brandId !== APP_BRAND.brandId) return false
-    if (isAutoApiBaseUrl(config.apiBaseUrl)) return target.kind === "managed"
-    return target.kind === "custom" && new URL(config.apiBaseUrl).href.replace(/\/+$/, "") === target.baseUrl &&
-      (config.apiUsername || "opencode") === target.username
+    const current = currentScheduleBackend(config)
+    return current !== null && target.brandId === current.brandId && (current.kind === "managed"
+      ? target.kind === "managed"
+      : target.kind === "custom" && target.baseUrl === current.baseUrl && target.username === current.username)
   } catch {
     return false
   }

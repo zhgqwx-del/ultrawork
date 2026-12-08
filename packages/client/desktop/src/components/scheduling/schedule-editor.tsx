@@ -88,7 +88,7 @@ export function scheduledTime(instant: number, language: string, timeZone: strin
   }
 }
 
-export function ScheduleEditor({ job, initialDefinition, initialSentence, modes, targets, busy, managed, onCancel, onSave }: {
+export function ScheduleEditor({ job, initialDefinition, initialSentence, modes, targets, busy, managed, enableDisabled = false, onCancel, onSave }: {
   job: ScheduledJob | null
   initialDefinition?: TaskDefinition
   initialSentence?: string
@@ -96,10 +96,12 @@ export function ScheduleEditor({ job, initialDefinition, initialSentence, modes,
   targets: DeliveryTarget[] | null
   busy: boolean
   managed: boolean
+  enableDisabled?: boolean
   onCancel: () => void
   onSave: (definition: TaskDefinition, action: "save" | "enable" | "test") => void
 }) {
   const { t, language } = useI18n()
+  const chatPreview = initialSentence !== undefined
   const { agents } = useAgents()
   const { workspacePath, recentPaths } = useWorkspace()
   const [definition, setDefinition] = useState<TaskDefinition>(() => job?.definition ?? initialDefinition ?? {
@@ -147,7 +149,7 @@ export function ScheduleEditor({ job, initialDefinition, initialSentence, modes,
     (manual || (result?.ok === true && !composing && !conflicts.schedule))
   const canSave = usableInput && ready && !!definition.title.trim() && !!definition.prompt.trim() && validWorkspace && validZone &&
     scheduleComplete(schedule) && previewError !== "invalid" && deliveryAvailable
-  const canEnable = canSave && typeof nextDue === "number" && nextDue > Date.now()
+  const canEnable = !enableDisabled && canSave && typeof nextDue === "number" && nextDue > Date.now()
   const sentenceIssue = !composing && result && !result.ok
     ? t(result.reason === "pattern" ? "schedule.quickFill.invalid" : `schedule.quickFill.${result.reason}`)
     : undefined
@@ -251,7 +253,7 @@ export function ScheduleEditor({ job, initialDefinition, initialSentence, modes,
 
   return (
     <form aria-labelledby="schedule-editor-heading" className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background"
-      onSubmit={(event) => { event.preventDefault(); if (!composing) save("save") }}>
+      onSubmit={(event) => { event.preventDefault(); if (!chatPreview && !composing) save("save") }}>
       <div className="@container min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
         <h2 id="schedule-editor-heading" className="mb-4 text-lg font-semibold">{t(job ? "schedule.edit" : "schedule.create")}</h2>
         <fieldset disabled={busy} className="grid min-w-0 gap-5">
@@ -466,7 +468,8 @@ export function ScheduleEditor({ job, initialDefinition, initialSentence, modes,
       <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border px-4 py-3 sm:px-5">
         <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>{t("schedule.cancel")}</Button>
         {!job?.enabled && <Button type="button" variant="outline" onClick={() => save("test")} disabled={!canSave || busy}>{t("schedule.test")}</Button>}
-        <Button type="submit" variant={job?.enabled ? "default" : "outline"} disabled={busy || !(job?.enabled ? canEnable : canSave)}>
+        <Button type={chatPreview ? "button" : "submit"} onClick={chatPreview ? () => save("save") : undefined}
+          variant={job?.enabled ? "default" : "outline"} disabled={busy || !(job?.enabled ? canEnable : canSave)}>
           {t(job?.enabled ? "schedule.save" : "schedule.draft")}
         </Button>
         {!job?.enabled && <Button type="button" onClick={() => save("enable")} disabled={!canEnable || busy}>{t("schedule.enable")}</Button>}

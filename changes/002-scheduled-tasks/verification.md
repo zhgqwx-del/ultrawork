@@ -584,3 +584,80 @@ CI 候选 `221028d5dec8646a36467930f7798f1f8609df5d` 的 16 个远端作业全�
 在上述待提交版本工作区运行冻结依赖安装、`turbo run typecheck`、桌面 `vitest run`、六个定时服务套件及 `bun test scripts/release-ci.test.ts`，分别通过依赖锁、9 个包、127 个测试文件共 1295 项、50 项及 10 项。文档及需求追踪检查通过。需监听回环端口及检查进程的套件在具备本机权限后复验。Rust 并行运行有一项既有动态端口可用性断言失败，使用 `cargo test --locked --lib -- --test-threads=1` 在同一工作区复跑，201 项通过。
 
 [PR #39 检查](https://github.com/zhgqwx-del/ultrawork/pull/39/checks)记录版本候选的三平台 CI。[发布流水线](https://github.com/zhgqwx-del/ultrawork/actions/workflows/release.yml?query=branch%3Av0.3.17)按合入提交上的版本标签构建验证两个品牌共 12 个安装包，核对大小、SHA-256、macOS Developer ID、公证和最低系统版本后由 [GitHub Release](https://github.com/zhgqwx-del/ultrawork/releases/tag/v0.3.17)提供下载。候选运行证据及实际设备覆盖边界见[复核修复验收](#独立复核后的修复验收)。
+
+## 聊天分流和确认修复
+
+本轮验收覆盖 [AC-SCHED-032](../../specs/scheduled-task-creation/spec.md#ac-sched-032)、[AC-SCHED-033](../../specs/scheduled-task-creation/spec.md#ac-sched-033) 和 [AC-SCHED-034](../../specs/scheduled-task-creation/spec.md#ac-sched-034)。受测内容为 `c44346d22ee9fdf8a3316e80353ec41811b490a9` 加本轮未提交修改，环境为 macOS arm64、Bun 1.3.12。用户已在诊断讨论确认范围，基线和未刷新远端的说明见[变更记录](change.md#聊天分流和确认修复)。
+
+| 检查 | 实际结果 |
+| --- | --- |
+| 实现前的桌面回归 | 意图和 Home 套件 6 项按预期失败，原句进入普通发送，已有会话的旧判据接受了带示例或否定的句子。创建恢复回归定位到会话草稿的普通保存缺少固定 ID，以及跨路由恢复缺少提交来源。打开预览后的隐式表单提交回归也在旧代码失败。 |
+| Chrome 基线对照 | 将最终端到端用例放到 `c44346d2` 的隔离副本，沿用同一浏览器、二进制与依赖。32 项既有断言通过，首次等待截图原句的首页工作日预览超时，命令退出码为 1。 |
+| Chrome 完整流程 | 在桌面包运行 `bun run e2e:sidebar-extensions`，50 项通过，其中 AC-SCHED-032 至 034 在首页和已有会话各验证一次。两处原句都预览周一至周五 09:00，确认前零写入。丢弃已提交的回执后按同一 ID 查询，只产生一条任务。推进到期后 OpenCode 只执行一轮，从对应任务历史打开同一会话并看到回复。示例对照各发送一次普通消息。 |
+| 工作区类型检查 | `bun run --bun turbo run typecheck` 9/9 通过。 |
+| 工作区测试 | `bun run --bun turbo run test --continue --output-logs=errors-only` 13/13 通过，桌面 127 个文件共 1316 项通过，ACP 255 项通过。默认沙箱限制回环地址监听，放行本地测试端口后通过。 |
+| Tauri 本机回归 | 在桌面 `src-tauri` 运行 `cargo test --locked --offline --lib -- --test-threads=1`，201 项通过。 |
+| 桌面前端构建 | 桌面包 `bun run build` 通过。Vite 报告混合导入和分块大小提示。 |
+| 文档和规格追踪 | `bun run --bun scripts/check-docs.ts` 与 `python3 -B scripts/check_traceability.py` 通过。规格追踪覆盖 2 份规格、7 项需求和 13 个场景。 |
+
+浏览器验收使用真实 OpenCode、生产调度路由、内存 SQLite 和本机确定性模型，以测试桥接 Tauri IPC 和可控时钟。连接器不参与投递。本次尚未复验实际安装包的原生 WebView，也未在 Windows 或 Linux 上运行端到端验证。存量系统任务及其历史沿用原调度器。
+
+## 编辑、回执恢复和分流复核修复验收
+
+用户确认修复复核发现的问题。以 `codex/scheduled-task-creation` 的 `c44346d22ee9fdf8a3316e80353ec41811b490a9` 加原有聊天创建改动为对照。最终验证使用同一 HEAD 上的未提交修复，环境为 macOS 15.8.3 arm64、Bun 1.3.12。
+
+| 场景 | 实现前对照 | 修复后 |
+| --- | --- | --- |
+| [AC-SCHED-035](../../specs/scheduled-task-creation/spec.md#ac-sched-035) | 新建 B 和编辑已保存 B 时，点击旧回执仍显示 B 的指令。保存路径读取的是 A 的 ID。 | 两种情况下均显示 A 的定义，保存仅更新 A 的 ID 和版本。管理页及交接套件 8 项通过。 |
+| [AC-SCHED-036](../../specs/scheduled-task-creation/spec.md#ac-sched-036) | 原提交的确定失败无法安全结束核对，切换后端后重试会再次提交。旧调度路由对封存与后端身份参数返回 `400`。取消回执丢失后仍可能走创建重试。 | 先查原 ID，已提交时取回原任务。未提交时只在原 ID 得到服务端封存后结束待核对。验证迟到请求、失效成员、后端切换、取消回执丢失、已保存对照和服务重启。首页与创建恢复共 61 项通过，调度服务、账本、时间三套件共 43 项通过。 |
+| [AC-SCHED-037](../../specs/scheduled-task-creation/spec.md#ac-sched-037) | 包含 URL 查询的委托被当作问句，明确超长委托和带引号或行内代码的系统命令被错误分流。 | URL 原文保留，超长明确委托显示限制提示。显式系统调度请求走普通聊天，查询调度器日志仍可预览。聊天意图、草稿入口和句子解析共 202 项通过。 |
+
+- `bun run --bun turbo run typecheck test --continue --force --output-logs=errors-only` 17/17 通过，包含桌面 127 个文件共 1353 项、ACP 257 项。原生 Rust `cargo test --locked --offline --lib -- --test-threads=1` 通过 201 项。两份安装验收脚本严格类型检查和发布契约 10 项通过。繁体字典、项目文档、2 份规格共 7 项需求和 16 个场景的追踪通过。
+- 同一端到端脚本在 Chrome 与 WebKit 上各通过 52 项。真实 Vite、OpenCode、调度路由和内存 SQLite 配合可控时钟及 Tauri IPC 桥接。两入口均验证截图原句、明确确认、丢回执后仍只有一个任务、到期仅一轮、历史打开原会话及普通消息发送。另验证从另一表单打开回执和取消后迟到请求无法登记。先前 Chrome 历史、WebKit 首页预览各出现一次等待超时，独立复跑通过。
+- 在隔离副本重新构建本地 arm64 macOS 调试 `.app`，临时复制到含中文和空格的安装、用户、工作区及数据路径。原生宿主成功启动随包四个侧车，运行时解析动态端口与数据目录。持久化任务到期仅运行一次，其历史中的原会话返回确定性结果。测试结束后验证宿主和四个侧车均退出。该调试包使用临时 ad-hoc 签名。
+- 使用同一调试包的四个侧车运行 `scripts/verify-brand-sidecars.ts --schedules --binaries-dir … --rollback-acp …`，26 项通过。包括 OpenCode 与 ACP 单 Agent、两类 Team 的实际调度和委派、回执去重、切换后端拒绝后封存、重启后迟到请求仍被挡住，以及 `v0.3.16` ACP 重开 schema 11 账本后读取、编辑和运行。官方旧 DMG 的 SHA-256 与前次验收的 `4590547762281b601f9b9fc422cb7677c6e907055a6dfbcc7433d970f81e5038` 相符，提取 arm64 切片并临时 ad-hoc 签名供隔离探针运行。初次探针误选了带新能力的候选包，直接编译的探针对照还出现一次 `connection_failed`。更换准确旧版对照并使用实际随包二进制后通过。
+- 新 ACP 已编译为 Windows x64 PE 和 Linux x64、arm64 ELF。本轮候选的 Windows、Linux 原生安装运行、三平台 CI 及正式签名安装包留待提交后的发行验证。模型使用本机替身，实际消息渠道和存量 `launchd` 任务不参与验收。
+
+### 同提交验收候选
+
+已刷新 `origin/main` 并固定基线 `81eb358f2dc8c172d00982f7f11eebf91390741b`。本地隔离验收分支 `codex/schedule-recovery-acceptance` 的候选为 `e9a8364b173c38eab8ba44d3803e7ee0b4ff5d5f`。候选为 CI 增加分支手动触发入口，原有主干与 PR 门禁继续生效。
+
+WebKit 两次在已有会话的原句预览处超时。独立探针确认，输入框可用时会话工作区仍在加载，按 Enter 保留原稿。测试现在等待「Set as scheduled task」可见后再按 Enter，继续验证真实键盘路径。最终候选 Chrome 和 WebKit 各 52/52 通过，全仓类型检查与测试 17/17 通过，冻结依赖安装、打包脚本类型检查、发布契约、繁体字典及规格追踪通过。浏览器等待修复仅修改验收脚本。
+
+用户明确授权后，将 `e9a8364b` 推送到公开验收分支。三平台 CI 和安装工件构建均核对了 GitHub 运行的 `head_sha`。安装工件使用分支手动运行。 [三平台 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47755727320) · [安装工件构建](https://github.com/zhgqwx-del/ultrawork/actions/runs/47755708026)
+
+Windows 的调度服务定向用例通过，桌面定向用例 332/333。一次失败发生在首页原句回归模拟组字结束后连按 Enter 的断言。独立对照只延长 IME 保护计时器，旧测试稳定插入两个换行。等待仅在组字保护结束后可见的「作为聊天消息发送」按钮，再模拟两次普通 Enter，原句、零写入、回执恢复及去重断言均通过。本地测试修复提交 `4b6f3a36d819873fca046ec902a2cc4198d05ec8` 只增加等待条件，在 macOS 复跑与 Windows 作业相同的 13 个桌面定向套件，333 项通过。 [Windows 首次失败日志](https://github.com/zhgqwx-del/ultrawork/actions/runs/47755727320/job/146418513823)
+
+| `e9a8364b` 原生与 CI 验收 | 实测结果 |
+| --- | --- |
+| 三平台 CI | 15/16 个作业通过。macOS 和 Ubuntu 各 5/5，Windows 4/5，文档 1/1。仅重跑原候选的 Windows Node 作业，仍在组字结束后检查原句的同一断言失败。 [第二次运行](https://github.com/zhgqwx-del/ultrawork/actions/runs/47755727320/attempts/2) |
+| Windows 原生 | 两品牌 NSIS 均通过窗口验收。两品牌离线 NSIS 和 MSI 分别通过独立安装、实际启动及清理。主构建的两项 Windows 作业已上传工件，串联安装步骤无可读日志或可用结论。首轮独立 MSI 的 Ultrawork 作业被取消，随后在另一 runner 通过。 [原生窗口](https://github.com/zhgqwx-del/ultrawork/actions/runs/47761895591) · [离线 NSIS](https://github.com/zhgqwx-del/ultrawork/actions/runs/47779112797) · [MyWork MSI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47780533386/job/146498148382) · [Ultrawork MSI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47814285004) |
+| Linux 原生 | 两品牌 Ubuntu DEB 和 Fedora RPM 实际安装，覆盖后台到期执行、通知、托盘和清理。Ubuntu 原生首页还核对了回车只预览，专用动作只创建一条有效任务。 [Ubuntu DEB](https://github.com/zhgqwx-del/ultrawork/actions/runs/47761884141) · [Fedora RPM](https://github.com/zhgqwx-del/ultrawork/actions/runs/47761895647) |
+| 正式签名包 | 两品牌 macOS Universal DMG 下载后核对了 GitHub ZIP 摘要、工件清单、只读挂载、Developer ID、Hardened Runtime、App/DMG 公证票据、Gatekeeper 和搬迁签名。宿主与四个随包侧车的 arm64/x86_64 最低系统版本均为 macOS 13.0。Ultrawork DMG SHA-256 `6e866d3abfea356c7ee36c31681d78b6ad3ffe23536dbe1baeec80325983ba99`，MyWork `9bf1973dd9c6d0d21f1f8a991b641029fb4be335658528e772757a84e6a3be8e`。 [Ultrawork DMG 工件](https://github.com/zhgqwx-del/ultrawork/actions/runs/47755708026/artifacts/16033215695) · [MyWork DMG 工件](https://github.com/zhgqwx-del/ultrawork/actions/runs/47755708026/artifacts/16032003648) |
+
+上述原生安装验证的运行 SHA 和工件源 SHA 均为 `e9a8364b173c38eab8ba44d3803e7ee0b4ff5d5f`。已检查工件构建和安装复验的发布作业均为跳过。该轮 Windows CI 的诊断与修复验证见下一节。
+
+六份原始 GitHub Actions ZIP 均与工件元数据中的摘要一致。整包下载中断后改为可恢复的分段下载，随后在本地 `e9a8364b` 检出运行 `scripts/release-ci.ts --verify-artifacts`，核对两个品牌六份清单和 12 个安装包的名称、大小与 SHA-256。当前流水线为 macOS DMG 进行 Developer ID 签名与公证，Windows/Linux 使用发行模式安装包。
+
+在本机隔离目录分别使用搬迁后的签名包侧车执行 `scripts/verify-brand-sidecars.ts --schedules --binaries-dir …`，Ultrawork 26/26、MyWork 24/24 通过，覆盖单 Agent、Team、固定 ID 去重、到期执行、切换后端拒绝、迟到写入封存及重启。Ultrawork 同时用官方 `v0.3.16` ACP 完成账本升级与回退。两次测试的子进程均回收。此处运行签名包的原生侧车，未启动已存在单实例套接字的同品牌界面。
+
+### 修正输入法测试后的同提交复验
+
+用户确认公开推送 `4b6f3a36d819873fca046ec902a2cc4198d05ec8` 到同一验收分支。该提交在 `e9a8364b` 上只增加首页测试的等待条件。原句、两次普通 Enter、零写入及回执恢复的断言均保留。分支上的工件构建和原生复验使用同一 SHA，发布作业均跳过。
+
+| `4b6f3a36` 检查 | 实测结果 |
+| --- | --- |
+| 三平台 CI | 16/16 个作业通过，Windows、Ubuntu、macOS 各 5/5，文档 1/1。Windows 桌面调度 333/333，含 AC-SCHED-032/033。首轮 macOS Node 作业被取消，GitHub 未记录 runner 和执行步骤。对同一 SHA 单独重跑该作业成功，桌面 1353/1353。 [最终 CI](https://github.com/zhgqwx-del/ultrawork/actions/runs/47821346473/attempts/2) · [Windows 原始日志](https://github.com/zhgqwx-del/ultrawork/actions/runs/47821346473/job/146636377490) |
+| 本地定向及浏览器 | 全仓类型检查与测试 17/17。Chrome 和 WebKit 各 52/52。两入口用截图原句检查预览、回执重试不重复创建、到期后从历史打开对应会话，以及普通聊天发送。 |
+| 工件构建与发行模式安装 | 同一 SHA 的两品牌六个构建作业全部通过。Windows 构建阶段两品牌均实际安装并启动标准 NSIS、离线 NSIS、MSI，验证宿主与四个随包侧车及进程清理。Ubuntu 构建阶段两品牌通过安装启动。 [工件构建](https://github.com/zhgqwx-del/ultrawork/actions/runs/47821355964) |
+| Windows 原生窗口 | 两品牌 NSIS 均通过窗口隐藏、调度到期执行、操作中心通知、托盘恢复原窗口、首页确认只登记一条未来任务及进程退出。 [Windows 原生复验](https://github.com/zhgqwx-del/ultrawork/actions/runs/47956459475) |
+| Linux 原生窗口 | 两品牌 Ubuntu DEB、Fedora RPM 均通过窗口隐藏、调度到期执行、通知、托盘恢复和进程退出。Ubuntu DEB 额外用 AT-SPI 验证首页 Enter 只预览、专用按钮只登记一条未来任务。Fedora RPM 验证 DNF 卸载。 [Ubuntu DEB](https://github.com/zhgqwx-del/ultrawork/actions/runs/47956452201) · [Fedora RPM](https://github.com/zhgqwx-del/ultrawork/actions/runs/47956458929) |
+| macOS 正式签名包 | 两品牌 Universal DMG 核对原始 GitHub 归档摘要、文件大小与 SHA-256，均通过只读挂载、Developer ID、Hardened Runtime、App 和 DMG 的公证校验、Gatekeeper、Finder 安装窗口布局及搬迁后的严格签名校验。宿主和四侧车的 arm64/x86_64 最低系统版本均为 13.0。Ultrawork DMG SHA-256 `0308201307e4ced5a89fd0c510ccf06e516344d9a27ad00b058d9beede9ffc0e`，MyWork `de1bf38ae3ef68c6f2f6f9b94e18634da4959ee6e55cdc2fd02b26c34c373b0e`。 [Ultrawork DMG](https://github.com/zhgqwx-del/ultrawork/actions/runs/47821355964/artifacts/16061727233) · [MyWork DMG](https://github.com/zhgqwx-del/ultrawork/actions/runs/47821355964/artifacts/16060838236) |
+
+实际运行签名包中的原生侧车，Ultrawork 26/26、MyWork 24/24。单 Agent、Team、到期执行、历史回读、切换后端后的封存、迟到写入及重启通过。Ultrawork 附加官方 `v0.3.16` ACP 的账本升级和回退，两次运行均回收了全部测试进程。签名包实测使用隔离侧车和确定性模型。
+
+在 `4b6f3a36` 的本地检出运行 `scripts/release-ci.ts --verify-artifacts`，两个品牌的六份原始 ZIP 均核对原始归档摘要，六份清单和 12 个安装包的名称、大小与 SHA-256 全部通过。三平台 CI、工件构建和三种原生复验共五次运行的 `head_sha` 都是 `4b6f3a36d819873fca046ec902a2cc4198d05ec8`，五次运行最终均成功。本轮完成候选验收，未合并、未打标签、未发布。
+
+### v0.3.18 发布准备
+
+已刷新并固定合入目标 `origin/main` 为 `81eb358f2dc8c172d00982f7f11eebf91390741b`，即正式 `v0.3.17` 的目标提交。发布准备沿用已验候选 `4b6f3a36` 的产品和测试内容，补齐验收记录、变更日志和 `v0.3.18` 版本号及锁文件。上节安装包与 CI 证据对应原候选，正式版本的合入提交、验证工件和标签流水线以实际运行记录为准。 [版本范围](https://github.com/zhgqwx-del/ultrawork/compare/v0.3.17...4b6f3a36)

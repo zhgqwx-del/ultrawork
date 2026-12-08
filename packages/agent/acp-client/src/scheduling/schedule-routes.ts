@@ -21,10 +21,15 @@ const enable = jobVersion.extend({ enabled: z.boolean() })
 const preview = z.strictObject({ schedule })
 const reference = z.string().min(1).max(1024)
 const workspace = z.string().max(4096).refine(isAbsolute).refine((value) => !value.includes("\0"))
+const expectedBackend = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("managed"), brandId: reference }),
+  z.strictObject({ kind: z.literal("custom"), brandId: reference, baseUrl: z.string().min(1).max(16_384), username: reference }),
+])
 const save = z.strictObject({
   enabled: z.boolean(),
   previous: jobVersion.optional(),
   creationId: z.uuid().optional(),
+  expectedBackend: expectedBackend.optional(),
   definition: z.strictObject({
     title: z.string().trim().min(1).max(256),
     prompt: z.string().min(1).max(32_000).refine((value) => value.trim() !== ""),
@@ -41,6 +46,7 @@ const save = z.strictObject({
     schedule,
   }),
 })
+const updateJobs = z.union([save, z.strictObject({ abandonCreationId: z.uuid() })])
 const manual = z.strictObject({
   jobId: z.uuid(),
   requestKey: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
@@ -113,9 +119,12 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
     }
   })
   app.put("/scheduling/jobs", async (c) => {
-    const result = save.safeParse(await c.req.json().catch(() => null))
+    const result = updateJobs.safeParse(await c.req.json().catch(() => null))
     if (!result.success) return c.json({ error: "invalid_request" }, 400)
-    const { definition, enabled, previous } = result.data
+    if ("abandonCreationId" in result.data) {
+      return c.json(service.store.abandonCreation(result.data.abandonCreationId.toLowerCase()))
+    }
+    const { definition, enabled, previous, expectedBackend } = result.data
     const creationId = result.data.creationId?.toLowerCase()
     if (creationId) {
       if (previous || !enabled) return c.json({ error: "invalid_request" }, 400)
@@ -124,10 +133,12 @@ export function createSchedulingRoutes(service?: ScheduleService, controlToken?:
       validateScheduleNextTime(definition.schedule, service.now(), true)
       const status = service.status()
       if (status.state !== "ready") return c.json({ error: status.reason ?? "scheduler_unavailable" }, 503)
+    } else if (expectedBackend) {
+      return c.json({ error: "invalid_request" }, 400)
     }
     if (!service.supports(definition)) return c.json({ error: "unsupported_task" }, 422)
     if (!creationId && definition.deliveryTargetId) await service.verifyDeliveryTarget(definition.deliveryTargetId)
-    const saved = creationId ? await service.create(creationId, definition) : service.save(definition, enabled, previous)
+    const saved = creationId ? await service.create(creationId, definition, expectedBackend) : service.save(definition, enabled, previous)
     service.wake()
     return c.json(saved)
   })

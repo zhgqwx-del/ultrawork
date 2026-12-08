@@ -495,7 +495,7 @@ function assertLedgerV11(instance: Instance) {
 
 async function verifySchedules(instance: Instance, customServer: Instance) {
   assert.deepEqual(await request(instance, "acp", "/scheduling/status"), {
-    state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true,
+    state: "ready", supportedModes: ["opencode", "external", "team"], supportsCreationId: true, supportsCreationRecovery: true,
   })
   const bareDelivery = await fetch(`http://127.0.0.1:${instance.ports.gateway}/channel/scheduled-delivery/targets`, {
     headers: { Authorization: authorization(instance) },
@@ -547,13 +547,15 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
     schedule: { kind: "once", date: date.slice(0, 10), time: date.slice(11, 16), timeZone: "UTC" },
   }
   const creationId = randomUUID()
-  const create = () => request(instance, "acp", "/scheduling/jobs", "PUT", { definition, enabled: true, creationId })
+  const expectedBackend = { kind: "managed", brandId: instance.context.identity.brandId }
+  const create = () => request(instance, "acp", "/scheduling/jobs", "PUT", { definition, enabled: true, creationId, expectedBackend })
   const automatic = await create()
   assert.deepEqual(automatic, {
     state: "saved", id: creationId, version: 1, enabled: true, nextDue: due, autoPaused: false,
     title: definition.title, timeZone: "UTC",
   })
   assert.deepEqual(await create(), automatic)
+  assert.deepEqual(await request(instance, "acp", "/scheduling/jobs", "PUT", { abandonCreationId: creationId }), automatic)
   assert.deepEqual(await request(instance, "acp", `/scheduling/job?jobId=${creationId}&creation=1`), automatic)
   assert.equal((await request(instance, "acp", "/scheduling/jobs")).jobs.length, legacy ? 2 : 1)
   assert.deepEqual((await request(instance, "acp", `/scheduling/history?jobId=${creationId}`)).runs, [])
@@ -678,6 +680,16 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
       username: "opencode", password: customServer.password,
     },
   }), { mode: 0o600 })
+  const abandonedId = randomUUID()
+  const pending = {
+    creationId: abandonedId, enabled: true, expectedBackend,
+    definition: { ...definition, schedule: { kind: "daily", time: "08:00", timeZone: "UTC" } },
+  }
+  await assert.rejects(request(instance, "acp", "/scheduling/jobs", "PUT", pending), /HTTP 409.*profile_changed/)
+  const abandoned = { state: "deleted", id: abandonedId }
+  assert.deepEqual(await request(instance, "acp", `/scheduling/job?jobId=${abandonedId}&creation=1`), { state: "missing", id: abandonedId })
+  assert.deepEqual(await request(instance, "acp", "/scheduling/jobs", "PUT", { abandonCreationId: abandonedId }), abandoned)
+  pass("The packaged scheduler rejects pending creation on a changed backend and fences the original ID")
   const denied = await request(instance, "acp", "/scheduling/run", "POST", {
     jobId: automatic.id, requestKey: "fixture-previous-backend",
   })
@@ -710,6 +722,8 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
   pass("Native ACP used the selected custom OpenCode endpoint and its own credentials without falling back locally")
 
   await replaceScheduler(instance, binaries.acp)
+  assert.deepEqual(await request(instance, "acp", "/scheduling/jobs", "PUT", pending), abandoned)
+  assert.equal((await request(instance, "acp", "/scheduling/jobs")).jobs.some(({ id }: { id: string }) => id === abandonedId), false)
   const replay = await request(instance, "acp", "/scheduling/run", "POST", {
     jobId: manual.id, requestKey: "fixture-custom",
   })
@@ -727,6 +741,7 @@ async function verifySchedules(instance: Instance, customServer: Instance) {
     const candidateTask = await request(instance, "acp", `/scheduling/job?jobId=${automatic.id}`)
     assert.equal(candidateTask.id, creationId)
     assert.equal(candidateTask.definition.prompt, definition.prompt)
+    await assert.rejects(request(instance, "acp", `/scheduling/job?jobId=${abandonedId}`), /HTTP 404/)
     assert((await request(instance, "acp", `/scheduling/history?jobId=${automatic.id}`)).runs.some(
       (entry: ScheduleRun) => entry.id === run.id && entry.state === "completed"))
     assert.deepEqual((await request(instance, "acp", `/scheduling/history?jobId=${legacy.id}`)).runs, [legacy.run])
